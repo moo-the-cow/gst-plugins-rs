@@ -241,6 +241,9 @@ pub(crate) struct FragmentHeaderConfiguration<'a> {
     streams: &'a [FragmentHeaderStream],
     buffers: &'a [Buffer],
 
+    /// If sidx boxes should be written before moof
+    write_sidx: bool,
+
     /// If this is for the last fragment.
     last_fragment: bool,
 }
