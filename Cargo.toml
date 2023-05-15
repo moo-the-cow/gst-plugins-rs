@@ -8,6 +8,7 @@ members = [
     "audio/audiofx",
     "audio/claxon",
     "audio/csound",
+    "audio/hrtf",
     "audio/lewton",
     "audio/spotify",
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2021 Tomasz Andrzejak <andreiltd@gmail.com>
+// Copyright (C) 2024 Tomasz Andrzejak <andreiltd@gmail.com>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public License, v2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at
@@ -13,169 +13,94 @@ use gst::subclass::prelude::*;
 use gst_base::prelude::*;
 use gst_base::subclass::prelude::*;
 
-use hrtf::{HrirSphere, HrtfContext, HrtfProcessor, Vec3};
+use sofar::reader::{Filter, OpenOptions, Sofar};
+use sofar::render::Renderer;
 
-use std::io::{Error, ErrorKind};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use byte_slice_cast::*;
-use rayon::prelude::*;
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use rayon::{prelude::*, ThreadPool};
+
+use crate::thread::thread_pool;
+use crate::CoordinateSystem;
+use crate::{SpatialObject, Vec3};
 
 use once_cell::sync::Lazy;
 static CAT: Lazy<gst::DebugCategory> = Lazy::new(|| {
     gst::DebugCategory::new(
-        "hrtfrender",
+        "sofalizer",
         gst::DebugColorFlags::empty(),
         Some("Head-Related Transfer Function Renderer"),
     )
 });
 
-static THREAD_POOL: Lazy<Mutex<Weak<ThreadPool>>> = Lazy::new(|| Mutex::new(Weak::new()));
+const DEFAULT_PARTITION_LENGTH: u64 = 64;
+const DEFAULT_BLOCK_LENGTH: u64 = 256;
+const DEFAULT_NEIGHBOR_ANGLE_STEP: f32 = 0.5;
+const DEFAULT_NEIGHBOR_RADIUS_STEP: f32 = 0.5;
+const DEFAULT_UPDATE_THRESHOLD: f32 = 0.01;
 
-const DEFAULT_INTERPOLATION_STEPS: u64 = 8;
-const DEFAULT_BLOCK_LENGTH: u64 = 512;
-const DEFAULT_DISTANCE_GAIN: f32 = 1.0;
+const DEFAULT_SOFA_COORDINATE_SYSTEM: CoordinateSystem = CoordinateSystem::Cartesian;
 
-#[derive(Clone, Copy)]
-struct SpatialObject {
-    /// Position values use a left-handed Cartesian coordinate system
-    position: Vec3,
-    /// Object attenuation by distance
-    distance_gain: f32,
-}
-
-impl From<gst::Structure> for SpatialObject {
-    fn from(s: gst::Structure) -> Self {
-        SpatialObject {
-            position: Vec3 {
-                x: s.get("x").expect("type checked upstream"),
-                y: s.get("y").expect("type checked upstream"),
-                z: s.get("z").expect("type checked upstream"),
-            },
-            distance_gain: s.get("distance-gain").expect("type checked upstream"),
-        }
-    }
-}
-
-impl From<SpatialObject> for gst::Structure {
-    fn from(obj: SpatialObject) -> Self {
-        gst::Structure::builder("application/spatial-object")
-            .field("x", obj.position.x)
-            .field("y", obj.position.y)
-            .field("z", obj.position.z)
-            .field("distance-gain", obj.distance_gain)
-            .build()
-    }
-}
-
-impl TryFrom<gst_audio::AudioChannelPosition> for SpatialObject {
-    type Error = gst::FlowError;
-
-    fn try_from(pos: gst_audio::AudioChannelPosition) -> Result<Self, gst::FlowError> {
-        use gst_audio::AudioChannelPosition::*;
-
-        let position = match pos {
-            FrontLeft => Vec3::new(-1.45, 0.0, 2.5),
-            FrontRight => Vec3::new(1.45, 0.0, 2.5),
-            FrontCenter | Mono => Vec3::new(0.0, 0.0, 2.5),
-            Lfe1 | Lfe2 => Vec3::new(0.0, 0.0, 0.0),
-            RearLeft => Vec3::new(-1.45, 0.0, -2.5),
-            RearRight => Vec3::new(1.45, 0.0, -2.5),
-            FrontLeftOfCenter => Vec3::new(-0.72, 0.0, 2.5),
-            FrontRightOfCenter => Vec3::new(0.72, 0.0, 2.5),
-            RearCenter => Vec3::new(0.0, 0.0, -2.5),
-            SideLeft => Vec3::new(-2.5, 0.0, -0.44),
-            SideRight => Vec3::new(2.5, 0.0, -0.44),
-            TopFrontLeft => Vec3::new(-0.72, 2.5, 1.25),
-            TopFrontRight => Vec3::new(0.72, 2.5, 1.25),
-            TopFrontCenter => Vec3::new(0.0, 2.5, 1.25),
-            TopCenter => Vec3::new(0.0, 2.5, 0.0),
-            TopRearLeft => Vec3::new(-0.72, 2.5, -1.25),
-            TopRearRight => Vec3::new(0.72, 2.5, -1.25),
-            TopSideLeft => Vec3::new(-1.25, 2.5, -0.22),
-            TopSideRight => Vec3::new(1.25, 2.5, -0.22),
-            TopRearCenter => Vec3::new(0.0, 2.5, -1.25),
-            BottomFrontCenter => Vec3::new(0.0, -2.5, 1.25),
-            BottomFrontLeft => Vec3::new(-0.72, -2.5, 1.25),
-            BottomFrontRight => Vec3::new(0.72, -2.5, 1.25),
-            WideLeft => Vec3::new(-2.5, 0.0, 1.45),
-            WideRight => Vec3::new(2.5, 0.0, 1.45),
-            SurroundLeft => Vec3::new(-2.5, 0.0, -1.45),
-            SurroundRight => Vec3::new(2.5, 0.0, -1.45),
-            _ => return Err(gst::FlowError::NotSupported),
-        };
-
-        Ok(SpatialObject {
-            position,
-            distance_gain: DEFAULT_DISTANCE_GAIN,
-        })
-    }
-}
-
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Settings {
-    interpolation_steps: u64,
+    partition_length: u64,
     block_length: u64,
+    neighbor_angle_step: f32,
+    neighbor_radius_step: f32,
+    update_threshold: f32,
     spatial_objects: Option<Vec<SpatialObject>>,
-    hrir_raw_bytes: Option<glib::Bytes>,
-    hrir_file_location: Option<String>,
+    sofa_file_location: Option<String>,
+    coordinate_system: CoordinateSystem,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            interpolation_steps: DEFAULT_INTERPOLATION_STEPS,
+            partition_length: DEFAULT_PARTITION_LENGTH,
             block_length: DEFAULT_BLOCK_LENGTH,
+            neighbor_angle_step: DEFAULT_NEIGHBOR_ANGLE_STEP,
+            neighbor_radius_step: DEFAULT_NEIGHBOR_RADIUS_STEP,
+            update_threshold: DEFAULT_UPDATE_THRESHOLD,
+            coordinate_system: DEFAULT_SOFA_COORDINATE_SYSTEM,
             spatial_objects: None,
-            hrir_raw_bytes: None,
-            hrir_file_location: None,
+            sofa_file_location: None,
         }
     }
 }
 
-impl Settings {
-    fn position(&self, channel: usize) -> Result<Vec3, gst::FlowError> {
-        Ok(self
-            .spatial_objects
-            .as_ref()
-            .ok_or(gst::FlowError::NotNegotiated)?[channel]
-            .position)
-    }
+#[derive(Clone)]
+enum ChannelProcessor {
+    /// Data in the input channel is discarded, e.g.: LFE and LFE2 channels.
+    Drop,
+    /// Normal operation, input channel is rendered to the given position.
+    Render(Box<ChannelRenderer>),
+}
 
-    fn distance_gain(&self, channel: usize) -> Result<f32, gst::FlowError> {
-        Ok(self
-            .spatial_objects
-            .as_ref()
-            .ok_or(gst::FlowError::NotNegotiated)?[channel]
-            .distance_gain)
-    }
-
-    fn sphere(&self, rate: u32) -> Result<hrtf::HrirSphere, hrtf::HrtfError> {
-        if let Some(bytes) = &self.hrir_raw_bytes {
-            return HrirSphere::new(bytes.as_byte_slice(), rate);
+impl ChannelProcessor {
+    pub fn reset(&mut self) {
+        match self {
+            ChannelProcessor::Drop => (),
+            ChannelProcessor::Render(render) => {
+                render.inner.reset();
+                render.spatial_object = None
+            }
         }
-
-        if let Some(path) = &self.hrir_file_location {
-            return HrirSphere::from_file(PathBuf::from(path), rate);
-        }
-
-        Err(Error::new(ErrorKind::Other, "Impulse response not set").into())
     }
 }
 
-struct ChannelProcessor {
-    prev_left_samples: Vec<f32>,
-    prev_right_samples: Vec<f32>,
-    prev_sample_vector: Option<Vec3>,
-    prev_distance_gain: Option<f32>,
+#[derive(Clone)]
+struct ChannelRenderer {
+    inner: Renderer,
     indata_scratch: Box<[f32]>,
-    outdata_scratch: Box<[(f32, f32)]>,
-    processor: HrtfProcessor,
+    outdata_left_scratch: Box<[f32]>,
+    outdata_right_scratch: Box<[f32]>,
+    spatial_object: Option<SpatialObject>,
 }
 
 struct State {
+    sofa: Sofar,
+    filter: Filter,
     ininfo: gst_audio::AudioInfo,
     outinfo: gst_audio::AudioInfo,
     adapter: gst_base::UniqueAdapter,
@@ -194,27 +119,57 @@ impl State {
 
     fn reset_processors(&mut self) {
         for cp in self.channel_processors.iter_mut() {
-            cp.prev_left_samples.fill(0.0);
-            cp.prev_right_samples.fill(0.0);
+            cp.reset();
         }
+    }
+
+    fn update_filters(
+        &mut self,
+        update: &[SpatialObject],
+        threshold: f32,
+        system: CoordinateSystem,
+    ) -> Result<(), sofar::render::Error> {
+        for (obj, cp) in Iterator::zip(update.iter(), self.channel_processors.iter_mut()) {
+            let ChannelProcessor::Render(cp) = cp else {
+                continue;
+            };
+
+            let prev_obj = cp.spatial_object.unwrap_or_default();
+            let next_obj = obj;
+
+            cp.spatial_object = Some(*next_obj);
+
+            if prev_obj.position.distance_to(next_obj.position) > threshold {
+                let Vec3 { x, y, z } = match system {
+                    CoordinateSystem::Cartesian => next_obj.position.to_cartesian().to_vec3(),
+                    CoordinateSystem::LeftHanded => next_obj.position.to_left_handed().to_vec3(),
+                    CoordinateSystem::RightHanded => next_obj.position.to_right_handed().to_vec3(),
+                };
+
+                self.sofa.filter(x, y, z, &mut self.filter);
+                cp.inner.set_filter(&self.filter)?;
+            }
+        }
+
+        Ok(())
     }
 }
 
 #[derive(Default)]
-pub struct HrtfRender {
+pub struct Sofalizer {
     settings: Mutex<Settings>,
     state: Mutex<Option<State>>,
     thread_pool: Mutex<Option<Arc<ThreadPool>>>,
 }
 
 #[glib::object_subclass]
-impl ObjectSubclass for HrtfRender {
-    const NAME: &'static str = "GstHrtfRender";
-    type Type = super::HrtfRender;
+impl ObjectSubclass for Sofalizer {
+    const NAME: &'static str = "GstSofalizer";
+    type Type = super::Sofalizer;
     type ParentType = gst_base::BaseTransform;
 }
 
-impl HrtfRender {
+impl Sofalizer {
     fn process(
         &self,
         outbuf: &mut gst::BufferRef,
@@ -246,6 +201,19 @@ impl HrtfRender {
         let thread_pool_guard = self.thread_pool.lock().unwrap();
         let thread_pool = thread_pool_guard.as_ref().ok_or(gst::FlowError::Error)?;
 
+        if let Some(spatial_objects) = &settings.spatial_objects {
+            state
+                .update_filters(
+                    spatial_objects,
+                    settings.update_threshold,
+                    settings.coordinate_system,
+                )
+                .map_err(|_| {
+                    gst::error!(CAT, imp: self, "Failed to update filters");
+                    gst::FlowError::Error
+                })?;
+        }
+
         while state.adapter.available() >= inblksz {
             let inbuf = state.adapter.take_buffer(inblksz).map_err(|_| {
                 gst::error!(CAT, imp: self, "Failed to map buffer");
@@ -266,13 +234,8 @@ impl HrtfRender {
                     .par_iter_mut()
                     .enumerate()
                     .try_for_each(|(i, cp)| -> Result<(), gst::FlowError> {
-                        let new_distance_gain = settings.distance_gain(i)?;
-                        let new_sample_vector = settings.position(i)?;
-
-                        // Convert to Right Handed, this is what HRTF crate expects
-                        let new_sample_vector = Vec3 {
-                            z: new_sample_vector.z * -1.0,
-                            ..new_sample_vector
+                        let ChannelProcessor::Render(cp) = cp else {
+                            return Ok(());
                         };
 
                         // Deinterleave single channel to scratch buffer
@@ -283,19 +246,21 @@ impl HrtfRender {
                             *y = *x;
                         }
 
-                        cp.processor.process_samples(HrtfContext {
-                            source: &cp.indata_scratch,
-                            output: &mut cp.outdata_scratch,
-                            new_sample_vector,
-                            new_distance_gain,
-                            prev_sample_vector: cp.prev_sample_vector.unwrap_or(new_sample_vector),
-                            prev_distance_gain: cp.prev_distance_gain.unwrap_or(new_distance_gain),
-                            prev_left_samples: &mut cp.prev_left_samples,
-                            prev_right_samples: &mut cp.prev_right_samples,
-                        });
+                        cp.inner
+                            .process_block(
+                                &cp.indata_scratch,
+                                &mut cp.outdata_left_scratch,
+                                &mut cp.outdata_right_scratch,
+                            )
+                            .map_err(|err| {
+                                gst::element_imp_error!(
+                                    self,
+                                    gst::CoreError::Failed,
+                                    ["Failed to process block {:?}", err]
+                                );
 
-                        cp.prev_sample_vector = Some(new_sample_vector);
-                        cp.prev_distance_gain = Some(new_distance_gain);
+                                gst::FlowError::Error
+                            })?;
 
                         Ok(())
                     })
@@ -303,17 +268,22 @@ impl HrtfRender {
 
             // unpack output scratch to output buffer
             state.channel_processors.iter_mut().for_each(|cp| {
-                for (x, y) in Iterator::zip(
-                    cp.outdata_scratch.iter(),
+                let ChannelProcessor::Render(cp) = cp else {
+                    return;
+                };
+
+                let gain = cp.spatial_object.unwrap().distance_gain;
+
+                for ((l, r), y) in Iterator::zip(
+                    Iterator::zip(
+                        cp.outdata_left_scratch.iter(),
+                        cp.outdata_right_scratch.iter(),
+                    ),
                     outdata[2 * written_samples..].chunks_exact_mut(2),
                 ) {
-                    y[0] += x.0;
-                    y[1] += x.1;
+                    y[0] += l * gain;
+                    y[1] += r * gain;
                 }
-
-                // HRTF is mixing processed samples with samples in output buffer, we need to
-                // reset scratch so it is not mixed with the next frame
-                cp.outdata_scratch.fill((0.0, 0.0));
             });
 
             written_samples += state.block_samples;
@@ -398,25 +368,25 @@ impl HrtfRender {
     }
 }
 
-impl ObjectImpl for HrtfRender {
+impl ObjectImpl for Sofalizer {
     fn properties() -> &'static [glib::ParamSpec] {
         static PROPERTIES: Lazy<Vec<glib::ParamSpec>> = Lazy::new(|| {
             vec![
-                glib::ParamSpecBoxed::builder::<glib::Bytes>("hrir-raw")
-                    .nick("Head Transform Impulse Response")
-                    .blurb("Head Transform Impulse Response raw bytes")
+                glib::ParamSpecString::builder("sofa")
+                    .nick("Sofa file")
+                    .blurb("Sofa file location to read from")
                     .mutable_ready()
                     .build(),
-                glib::ParamSpecString::builder("hrir-file")
-                    .nick("Head Transform Impulse Response")
-                    .blurb("Head Transform Impulse Response file location to read from")
+                glib::ParamSpecEnum::builder_with_default("sofa-coordinate-system", DEFAULT_SOFA_COORDINATE_SYSTEM)
+                    .nick("Sofa Coordinate System")
+                    .blurb("Coordinate system used in Sofa file, usually Cartesian")
                     .mutable_ready()
                     .build(),
-                glib::ParamSpecUInt64::builder("interpolation-steps")
-                    .nick("Interpolation Steps")
-                    .blurb("Interpolation Steps is the amount of slices to cut source to")
+                glib::ParamSpecUInt64::builder("partition-length")
+                    .nick("Partition Length")
+                    .blurb("partition size for uniformly partitioned convolution algorithm")
                     .maximum(u64::MAX - 1)
-                    .default_value(DEFAULT_INTERPOLATION_STEPS)
+                    .default_value(DEFAULT_PARTITION_LENGTH)
                     .mutable_ready()
                     .build(),
                 glib::ParamSpecUInt64::builder("block-length")
@@ -424,6 +394,30 @@ impl ObjectImpl for HrtfRender {
                     .blurb("Block Length is the length of each slice")
                     .maximum(u64::MAX - 1)
                     .default_value(DEFAULT_BLOCK_LENGTH)
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecFloat::builder("neighbor-angle-step")
+                    .nick("Neighbor Angle Step")
+                    .blurb("Neighbor search angle step measured in degrees")
+                    .minimum(0.0)
+                    .maximum(360.0)
+                    .default_value(DEFAULT_NEIGHBOR_ANGLE_STEP)
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecFloat::builder("neighbor-radius-step")
+                    .nick("Neighbor Radius Step")
+                    .blurb("Neighbor search radius step measured in meters")
+                    .minimum(0.0)
+                    .maximum(f32::MAX)
+                    .default_value(DEFAULT_NEIGHBOR_RADIUS_STEP)
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecFloat::builder("update-threshold")
+                    .nick("Update Threshold")
+                    .blurb("Minimum distance between object updates to trigger reading of a new filter")
+                    .minimum(0.0)
+                    .maximum(f32::MAX)
+                    .default_value(DEFAULT_UPDATE_THRESHOLD)
                     .mutable_ready()
                     .build(),
                 gst::ParamSpecArray::builder("spatial-objects")
@@ -434,7 +428,7 @@ impl ObjectImpl for HrtfRender {
                             .build(),
                     )
                     .nick("Spatial Objects")
-                    .blurb("Spatial object Metadata to apply on input channels")
+                    .blurb("Spatial object Metadata to apply on input channels, coordinate system is defined by SOFA file")
                     .mutable_playing()
                     .build(),
             ]
@@ -445,21 +439,33 @@ impl ObjectImpl for HrtfRender {
 
     fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
         match pspec.name() {
-            "hrir-raw" => {
+            "sofa" => {
                 let mut settings = self.settings.lock().unwrap();
-                settings.hrir_raw_bytes = value.get().expect("type checked upstream");
+                settings.sofa_file_location = value.get().expect("type checked upstream");
             }
-            "hrir-file" => {
+            "sofa-coordinate-system" => {
                 let mut settings = self.settings.lock().unwrap();
-                settings.hrir_file_location = value.get().expect("type checked upstream");
+                settings.coordinate_system = value.get().expect("type checked upstream");
             }
-            "interpolation-steps" => {
+            "partition-length" => {
                 let mut settings = self.settings.lock().unwrap();
-                settings.interpolation_steps = value.get().expect("type checked upstream");
+                settings.partition_length = value.get().expect("type checked upstream");
             }
             "block-length" => {
                 let mut settings = self.settings.lock().unwrap();
                 settings.block_length = value.get().expect("type checked upstream");
+            }
+            "neighbor-angle-step" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.neighbor_angle_step = value.get().expect("type checked upstream");
+            }
+            "neighbor-radius-step" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.neighbor_radius_step = value.get().expect("type checked upstream");
+            }
+            "update-threshold" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.update_threshold = value.get().expect("type checked upstream");
             }
             "spatial-objects" => {
                 let mut settings = self.settings.lock().unwrap();
@@ -496,21 +502,33 @@ impl ObjectImpl for HrtfRender {
 
     fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
         match pspec.name() {
-            "hrir-raw" => {
+            "sofa" => {
                 let settings = self.settings.lock().unwrap();
-                settings.hrir_raw_bytes.to_value()
+                settings.sofa_file_location.to_value()
             }
-            "hrir-file" => {
+            "sofa-coordinate-system" => {
                 let settings = self.settings.lock().unwrap();
-                settings.hrir_file_location.to_value()
+                settings.coordinate_system.to_value()
             }
-            "interpolation-steps" => {
+            "partition-length" => {
                 let settings = self.settings.lock().unwrap();
-                settings.interpolation_steps.to_value()
+                settings.partition_length.to_value()
             }
             "block-length" => {
                 let settings = self.settings.lock().unwrap();
                 settings.block_length.to_value()
+            }
+            "neighbor-angle-step" => {
+                let settings = self.settings.lock().unwrap();
+                settings.neighbor_angle_step.to_value()
+            }
+            "neighbor-radius-step" => {
+                let settings = self.settings.lock().unwrap();
+                settings.neighbor_radius_step.to_value()
+            }
+            "update-threshold" => {
+                let settings = self.settings.lock().unwrap();
+                settings.update_threshold.to_value()
             }
             "spatial-objects" => {
                 let settings = self.settings.lock().unwrap();
@@ -529,9 +547,9 @@ impl ObjectImpl for HrtfRender {
     }
 }
 
-impl GstObjectImpl for HrtfRender {}
+impl GstObjectImpl for Sofalizer {}
 
-impl ElementImpl for HrtfRender {
+impl ElementImpl for Sofalizer {
     fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
         static ELEMENT_METADATA: Lazy<gst::subclass::ElementMetadata> = Lazy::new(|| {
             gst::subclass::ElementMetadata::new(
@@ -580,7 +598,7 @@ impl ElementImpl for HrtfRender {
     }
 }
 
-impl BaseTransformImpl for HrtfRender {
+impl BaseTransformImpl for Sofalizer {
     const MODE: gst_base::subclass::BaseTransformMode =
         gst_base::subclass::BaseTransformMode::NeverInPlace;
     const PASSTHROUGH_ON_SAME_CAPS: bool = false;
@@ -649,7 +667,7 @@ impl BaseTransformImpl for HrtfRender {
 
                 if direction == gst::PadDirection::Sink {
                     s.set("channels", 2);
-                    s.set("channel-mask", gst::Bitmask(0x3));
+                    s.set("channel-mask", 0x3);
                 } else {
                     let settings = self.settings.lock().unwrap();
                     if let Some(objs) = &settings.spatial_objects {
@@ -690,50 +708,78 @@ impl BaseTransformImpl for HrtfRender {
         let settings = &mut self.settings.lock().unwrap();
 
         if settings.spatial_objects.is_none() {
-            if let Some(positions) = ininfo.positions() {
-                let objs: Result<Vec<_>, _> = positions
-                    .iter()
-                    .map(|p| SpatialObject::try_from(*p))
-                    .collect();
-
-                if objs.is_err() {
-                    return Err(gst::loggable_error!(CAT, "Unsupported channel position"));
-                }
-
-                settings.spatial_objects = objs.ok();
-            } else {
+            let Some(positions) = ininfo.positions() else {
                 return Err(gst::loggable_error!(CAT, "Cannot infer object positions"));
-            }
+            };
+
+            settings.spatial_objects = Some(
+                positions
+                    .iter()
+                    .copied()
+                    .map(SpatialObject::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| gst::loggable_error!(CAT, "Unsupported channel position"))?,
+            );
         }
 
         if settings.spatial_objects.as_ref().unwrap().len() != ininfo.channels() as usize {
             return Err(gst::loggable_error!(CAT, "Wrong number of spatial objects"));
         }
 
-        let sphere = settings
-            .sphere(ininfo.rate())
-            .map_err(|e| gst::loggable_error!(CAT, "Failed to load sphere {:?}", e))?;
+        let rate = ininfo.rate() as f32;
+        let partition_len = settings.partition_length as usize;
+        let block_samples = settings.block_length as usize;
 
-        let steps = settings.interpolation_steps as usize;
-        let blklen = settings.block_length as usize;
+        if block_samples.rem_euclid(partition_len) != 0 {
+            return Err(gst::loggable_error!(
+                CAT,
+                "Block Length is not multiple of Partition Length",
+            ));
+        }
 
-        let block_samples = blklen
-            .checked_mul(steps)
-            .ok_or_else(|| gst::loggable_error!(CAT, "Not enough memory for frame allocation"))?;
+        let sofa = OpenOptions::new()
+            .sample_rate(rate)
+            .neighbor_angle_step(settings.neighbor_angle_step)
+            .neighbor_radius_step(settings.neighbor_radius_step)
+            .normalized(true)
+            .cached(true)
+            .open(settings.sofa_file_location.clone().unwrap_or_default())
+            .map_err(|err| gst::loggable_error!(CAT, "Failed open sofa file: {}", err))?;
 
-        let channel_processors = (0..ininfo.channels())
-            .map(|_| ChannelProcessor {
-                prev_left_samples: vec![0.0; block_samples],
-                prev_right_samples: vec![0.0; block_samples],
-                prev_sample_vector: None,
-                prev_distance_gain: None,
-                indata_scratch: vec![0.0; block_samples].into_boxed_slice(),
-                outdata_scratch: vec![(0.0, 0.0); block_samples].into_boxed_slice(),
-                processor: HrtfProcessor::new(sphere.to_owned(), steps, blklen),
+        let renderer = Renderer::builder(sofa.filter_len())
+            .with_sample_rate(rate)
+            .with_partition_len(partition_len)
+            .build()
+            .map_err(|err| gst::loggable_error!(CAT, "Failed to build Renderer: {}", err))?;
+
+        let channel_renderer = ChannelProcessor::Render(Box::new(ChannelRenderer {
+            inner: renderer,
+            spatial_object: None,
+            indata_scratch: vec![0.0; block_samples].into_boxed_slice(),
+            outdata_left_scratch: vec![0.0; block_samples].into_boxed_slice(),
+            outdata_right_scratch: vec![0.0; block_samples].into_boxed_slice(),
+        }));
+
+        let channel_processors = (0..ininfo.channels() as usize)
+            .map(|ch| {
+                use gst_audio::AudioChannelPosition::*;
+
+                // Use `Drop` processor for Lfe channels
+                ininfo.positions().and_then(|pos| pos.get(ch)).map_or_else(
+                    || channel_renderer.clone(),
+                    |p| match *p {
+                        Lfe1 | Lfe2 => ChannelProcessor::Drop,
+                        _ => channel_renderer.clone(),
+                    },
+                )
             })
             .collect();
 
+        let filter = Filter::new(sofa.filter_len());
+
         *self.state.lock().unwrap() = Some(State {
+            sofa,
+            filter,
             ininfo,
             outinfo,
             block_samples,
@@ -779,24 +825,7 @@ impl BaseTransformImpl for HrtfRender {
 
     fn start(&self) -> Result<(), gst::ErrorMessage> {
         // get global thread pool
-        let mut thread_pool_g = THREAD_POOL.lock().unwrap();
-        let mut thread_pool = self.thread_pool.lock().unwrap();
-
-        if let Some(tp) = thread_pool_g.upgrade() {
-            *thread_pool = Some(tp);
-        } else {
-            let tp = ThreadPoolBuilder::new().build().map_err(|_| {
-                gst::error_msg!(
-                    gst::CoreError::Failed,
-                    ["Could not create rayon thread pool"]
-                )
-            })?;
-
-            let tp = Arc::new(tp);
-
-            *thread_pool = Some(tp);
-            *thread_pool_g = Arc::downgrade(thread_pool.as_ref().unwrap());
-        }
+        *self.thread_pool.lock().unwrap() = Some(thread_pool()?);
 
         Ok(())
     }

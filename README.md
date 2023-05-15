@@ -54,13 +54,15 @@ You will find the following plugins in this repository:
       - `rsaudioecho`: a simple echo/reverb filter.
       - `audioloudnorm`: [audio normalization](http://k.ylo.ph/2016/04/04/loudnorm.html) filter.
       - `audiornnoise`: Filter for [removing noise](https://jmvalin.ca/demo/rnnoise/).
-      - `ebur128level`: Filter for measuring audio loudness according to EBU R-128.
-      - `hrtfrender`: Filter for rendering audio according to a [head-related transfer
-        function](https://en.wikipedia.org/wiki/Head-related_transfer_function).
+      - `ebur128level`: Filter for measuring audio loudness according to EBU R-128.  
 
     - `claxon`: A FLAC decoder based on the [Claxon](https://github.com/ruuda/claxon) library.
 
     - `csound`: A plugin to implement audio effects using the [Csound](https://csound.com/) library.
+
+    - `hrtf`: Filters for rendering audio according to a [head-related transferfunction](https://en.wikipedia.org/wiki/Head-related_transfer_function).
+      - `hrtfrender`: Read and render filters from IRCAM binary files.
+      - `sofalizer`:  Read and render filters from SOFA files.
 
     - `lewton`: A Vorbis decoder based on the [lewton](https://github.com/RustAudio/lewton) library.
 

@@ -4,6 +4,7 @@
 option('audiofx', type: 'feature', value: 'auto', description: 'Build audiofx plugin')
 option('claxon', type: 'feature', value: 'auto', description: 'Build claxon plugin')
 option('csound', type: 'feature', value: 'auto', description: 'Build csound plugin')
+option('hrtf', type: 'feature', value: 'auto', description: 'Build hrtf plugin')
 option('lewton', type: 'feature', value: 'auto', description: 'Build lewton plugin')
 option('spotify', type: 'feature', value: 'auto', description: 'Build spotify plugin')
 
