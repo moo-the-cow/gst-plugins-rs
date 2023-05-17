@@ -15,7 +15,7 @@ use anyhow::{anyhow, Error};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::ops::Mul;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::homegrown_cc::CongestionController;
 use super::{WebRTCSinkCongestionControl, WebRTCSinkError, WebRTCSinkMitigationMode};
@@ -173,6 +173,8 @@ struct Session {
 
     // When not None, constructed from offer SDP
     codecs: Option<BTreeMap<i32, Codec>>,
+
+    ended_cvar_pair: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -790,8 +792,14 @@ impl State {
             session.links.remove(ssrc);
         }
 
-        session.pipeline.call_async(|pipeline| {
+        let ended_cvar_pair = session.ended_cvar_pair.clone();
+        session.pipeline.call_async(move |pipeline| {
             let _ = pipeline.set_state(gst::State::Null);
+
+            let (lock, cvar) = &*ended_cvar_pair;
+            let mut ended = lock.lock().unwrap();
+            *ended = true;
+            cvar.notify_one();
         });
     }
 
@@ -837,6 +845,7 @@ impl Session {
             links: HashMap::new(),
             stats_sigid: None,
             codecs: None,
+            ended_cvar_pair: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
@@ -1048,6 +1057,16 @@ impl Session {
                 Ok(())
             }
             Err(err) => Err(anyhow!("Could not link producer: {:?}", err)),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.ended_cvar_pair;
+        let mut ended = lock.lock().unwrap();
+        while !*ended {
+            ended = cvar.wait(ended).unwrap();
         }
     }
 }
