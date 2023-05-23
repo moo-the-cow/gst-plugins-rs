@@ -47,6 +47,9 @@ data-encoding = "2.3.3"
 url-escape = "0.1.1"
 
 [dev-dependencies]
+gst-audio = { git="https://gitlab.freedesktop.org/gstreamer/gstreamer-rs", package = "gstreamer-audio", features = ["v1_20"] }
+gst-check = { git="https://gitlab.freedesktop.org/gstreamer/gstreamer-rs", package = "gstreamer-check", features = ["v1_20"] }
+gst_plugin_webrtc_signalling = { path="signalling", package = "gst-plugin-webrtc-signalling" }
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["registry", "env-filter"] }
 tracing-log = "0.1"

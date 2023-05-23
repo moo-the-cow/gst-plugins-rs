@@ -976,6 +976,16 @@ impl WebRTCSrc {
         }
     }
 
+    fn maybe_end_session(&self) {
+        if let Some(session_id) = self.state.lock().unwrap().session_id.as_deref() {
+            self.signaller().end_session(session_id);
+        }
+
+        // FIXME only do that if there was a session
+        // Might wan to wait for the signalle signal "session-ended" to complete (condvar)
+        gst::info!(CAT, imp: self, "Session ended");
+    }
+
     fn maybe_stop_signaller(&self) {
         let mut state = self.state.lock().unwrap();
         if state.signaller_state == SignallerState::Started {
@@ -1037,15 +1047,23 @@ impl ElementImpl for WebRTCSrc {
         transition: gst::StateChange,
     ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
         let obj = &*self.obj();
-        if let gst::StateChange::NullToReady = transition {
-            if let Err(err) = self.prepare() {
-                gst::element_error!(
-                    obj,
-                    gst::StreamError::Failed,
-                    ["Failed to prepare: {}", err]
-                );
-                return Err(gst::StateChangeError);
+
+        match transition {
+            gst::StateChange::NullToReady => {
+                if let Err(err) = self.prepare() {
+                    gst::element_error!(
+                        obj,
+                        gst::StreamError::Failed,
+                        ["Failed to prepare: {}", err]
+                    );
+                    return Err(gst::StateChangeError);
+                }
             }
+            gst::StateChange::PausedToReady => {
+                // Notify the peer that we are stopping
+                self.maybe_end_session();
+            }
+            _ => (),
         }
 
         let mut ret = self.parent_change_state(transition);
