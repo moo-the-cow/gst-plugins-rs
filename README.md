@@ -30,6 +30,8 @@ You will find the following plugins in this repository:
 
     - `hlssink3`: An element for generating MPEG-TS HLS streams.
 
+    - `icecastsink`: shout2send-like element to send audio to an Icecast server
+
     - `ndi`: An [NDI](https://www.newtek.com/ndi/) plugin containing a source, sink and device provider.
 
     - `onvif`: Various elements for parsing, RTP (de)payloading, overlaying of ONVIF timed metadata.
