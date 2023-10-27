@@ -40,6 +40,7 @@ mod mp2t;
 mod mp4a;
 mod mp4g;
 mod mparobust;
+mod mpa;
 mod opus;
 mod pcmau;
 mod smpte291;
@@ -91,6 +92,9 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
 
     mp4g::depay::register(plugin)?;
     mp4g::pay::register(plugin)?;
+
+    mpa::depay::register(plugin)?;
+    mpa::pay::register(plugin)?;
 
     mparobust::depay::register(plugin)?;
 
