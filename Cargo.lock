@@ -1945,6 +1945,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "fnv_rs"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d1a20ad5887f117a162e550abf373f3913617e0e392e3fb859610da7e9092b"
+dependencies = [
+ "hex",
+ "paste",
+ "rustc_version",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2972,6 +2983,8 @@ dependencies = [
  "bitstream-io",
  "byte-slice-cast",
  "chrono",
+ "data-encoding",
+ "fnv_rs",
  "futures",
  "gio",
  "gst-plugin-version-helper",
@@ -2984,6 +2997,7 @@ dependencies = [
  "gstreamer-rtp",
  "gstreamer-video",
  "hex",
+ "itertools 0.12.1",
  "log",
  "rand",
  "rtcp-types",
