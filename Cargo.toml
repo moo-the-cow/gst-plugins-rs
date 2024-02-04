@@ -10,6 +10,7 @@ members = [
     "audio/csound",
     "audio/lewton",
     "audio/spotify",
+    "audio/symphonia",
 
     "generic/file",
     "generic/sodium",
@@ -63,6 +64,7 @@ default-members = [
     "audio/audiofx",
     "audio/claxon",
     "audio/lewton",
+    "audio/symphonia",
 
     "generic/threadshare",
     "generic/inter",
@@ -109,3 +111,22 @@ panic = 'unwind'
 
 [profile.dev]
 opt-level = 1
+
+
+[patch.'https://gitlab.freedesktop.org/gstreamer/gstreamer-rs']
+gstreamer-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-app-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-app = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-audio-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-audio = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-base-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-base = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-check-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-check = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-net-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-net = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-rtp-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-rtp = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-video-sys = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
+gstreamer-video = { git = "https://gitlab.freedesktop.org/fengalin/gstreamer-rs", branch = "nullability-into-option-args" }
