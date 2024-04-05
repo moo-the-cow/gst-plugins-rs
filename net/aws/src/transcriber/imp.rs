@@ -88,13 +88,19 @@ pub(super) struct Settings {
     translate_lookahead: gst::ClockTime,
     lateness: gst::ClockTime,
     pub language_code: String,
+    pub identify_language: bool,
+    pub language_options: Option<String>,
+    pub preferred_language: Option<String>,
+    pub identify_multiple_languages: bool,
     pub vocabulary: Option<String>,
+    pub vocabularies: Option<String>,
     pub session_id: Option<String>,
     pub results_stability: AwsTranscriberResultStability,
     access_key: Option<String>,
     secret_access_key: Option<String>,
     session_token: Option<String>,
     pub vocabulary_filter: Option<String>,
+    pub vocabulary_filters: Option<String>,
     pub vocabulary_filter_method: AwsTranscriberVocabularyFilterMethod,
 }
 
@@ -106,13 +112,19 @@ impl Default for Settings {
             translate_lookahead: DEFAULT_TRANSLATE_LOOKAHEAD,
             lateness: DEFAULT_LATENESS,
             language_code: DEFAULT_INPUT_LANG_CODE.to_string(),
+            identify_language: false,
+            language_options: None,
+            preferred_language: None,
+            identify_multiple_languages: false,
             vocabulary: None,
+            vocabularies: None,
             session_id: None,
             results_stability: DEFAULT_STABILITY,
             access_key: None,
             secret_access_key: None,
             session_token: None,
             vocabulary_filter: None,
+            vocabulary_filters: None,
             vocabulary_filter_method: DEFAULT_VOCABULARY_FILTER_METHOD,
         }
     }
@@ -679,9 +691,33 @@ impl ObjectImpl for Transcriber {
                 glib::ParamSpecString::builder("language-code")
                     .nick("Language Code")
                     .blurb("The Language of the Stream, see \
-                        <https://docs.aws.amazon.com/transcribe/latest/dg/how-streaming-transcription.html> \
+                        <https://docs.aws.amazon.com/transcribe/latest/dg/supported-languages.html> \
                         for an up to date list of allowed languages")
                     .default_value(Some(DEFAULT_INPUT_LANG_CODE))
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecBoolean::builder("identify-language")
+                    .nick("Identify Language")
+                    .blurb("Enables automatic language identification, see \
+                        <https://docs.rs/aws-sdk-transcribestreaming/1.17.0/aws_sdk_transcribestreaming/operation/start_stream_transcription/builders/struct.StartStreamTranscriptionFluentBuilder.html#method.identify_language>")
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecString::builder("language-options")
+                    .nick("Language Options")
+                    .blurb("Two or more comma-separated language codes that represent the languages which may be present in the media, see \
+                        <https://docs.rs/aws-sdk-transcribestreaming/1.17.0/aws_sdk_transcribestreaming/operation/start_stream_transcription/builders/struct.StartStreamTranscriptionFluentBuilder.html#method.language_options>")
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecString::builder("preferred-language")
+                    .nick("Preferred Language")
+                    .blurb("Preferred language from the subset of languages codes specified in `language-options`, see \
+                        <https://docs.rs/aws-sdk-transcribestreaming/1.17.0/aws_sdk_transcribestreaming/operation/start_stream_transcription/builders/struct.StartStreamTranscriptionFluentBuilder.html#method.preferred_language>")
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecBoolean::builder("identify-multiple-languages")
+                    .nick("Identify Multiple Languages")
+                    .blurb("Enables automatic multi-language identification, see \
+                        <https://docs.rs/aws-sdk-transcribestreaming/1.17.0/aws_sdk_transcribestreaming/operation/start_stream_transcription/builders/struct.StartStreamTranscriptionFluentBuilder.html#method.identify_multiple_languages>")
                     .mutable_ready()
                     .build(),
                 glib::ParamSpecUInt::builder(DEPRECATED_LATENCY_PROPERTY)
@@ -728,6 +764,12 @@ impl ObjectImpl for Transcriber {
                         for more information")
                     .mutable_ready()
                     .build(),
+                glib::ParamSpecString::builder("vocabulary-names")
+                    .nick("Vocabulary Names")
+                    .blurb("The names of comma-separated custom vocabularies to be used with identify-language or identify-multiple-languages, see \
+                        <https://docs.rs/aws-sdk-transcribestreaming/1.17.0/aws_sdk_transcribestreaming/operation/start_stream_transcription/builders/struct.StartStreamTranscriptionFluentBuilder.html#method.vocabulary_names>")
+                    .mutable_ready()
+                    .build(),
                 glib::ParamSpecString::builder("session-id")
                     .nick("Session ID")
                     .blurb("The ID of the transcription session, must be length 36")
@@ -760,6 +802,12 @@ impl ObjectImpl for Transcriber {
                         for more information")
                     .mutable_ready()
                     .build(),
+                glib::ParamSpecString::builder("vocabulary-filter-names")
+                    .nick("Vocabulary Filter Names")
+                    .blurb("The names of comma-separated custom filter vocabularies to be used with identify-language or identify-multiple-languages, see \
+                        <https://docs.rs/aws-sdk-transcribestreaming/1.17.0/aws_sdk_transcribestreaming/operation/start_stream_transcription/builders/struct.StartStreamTranscriptionFluentBuilder.html#method.vocabulary_filter_names>")
+                    .mutable_ready()
+                    .build(),
                 glib::ParamSpecEnum::builder_with_default("vocabulary-filter-method", DEFAULT_VOCABULARY_FILTER_METHOD)
                     .nick("Vocabulary Filter Method")
                     .blurb("Defines how filtered words will be edited, has no effect when vocabulary-filter-name isn't set")
@@ -785,6 +833,22 @@ impl ObjectImpl for Transcriber {
             "language-code" => {
                 let mut settings = self.settings.lock().unwrap();
                 settings.language_code = value.get().expect("type checked upstream");
+            }
+            "identify-language" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.identify_language = value.get().unwrap();
+            }
+            "language-options" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.language_options = value.get().unwrap();
+            }
+            "preferred-language" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.preferred_language = value.get().unwrap();
+            }
+            "identify-multiple-languages" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.identify_multiple_languages = value.get().unwrap();
             }
             DEPRECATED_LATENCY_PROPERTY => {
                 let mut settings = self.settings.lock().unwrap();
@@ -816,6 +880,10 @@ impl ObjectImpl for Transcriber {
                 let mut settings = self.settings.lock().unwrap();
                 settings.vocabulary = value.get().expect("type checked upstream");
             }
+            "vocabulary-names" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.vocabularies = value.get().expect("type checked upstream");
+            }
             "session-id" => {
                 let mut settings = self.settings.lock().unwrap();
                 settings.session_id = value.get().expect("type checked upstream");
@@ -842,6 +910,10 @@ impl ObjectImpl for Transcriber {
                 let mut settings = self.settings.lock().unwrap();
                 settings.vocabulary_filter = value.get().expect("type checked upstream");
             }
+            "vocabulary-filter-names" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.vocabulary_filters = value.get().expect("type checked upstream");
+            }
             "vocabulary-filter-method" => {
                 let mut settings = self.settings.lock().unwrap();
                 settings.vocabulary_filter_method = value
@@ -857,6 +929,22 @@ impl ObjectImpl for Transcriber {
             "language-code" => {
                 let settings = self.settings.lock().unwrap();
                 settings.language_code.to_value()
+            }
+            "identify-language" => {
+                let settings = self.settings.lock().unwrap();
+                settings.identify_language.to_value()
+            }
+            "language-options" => {
+                let settings = self.settings.lock().unwrap();
+                settings.language_options.to_value()
+            }
+            "preferred-language" => {
+                let settings = self.settings.lock().unwrap();
+                settings.preferred_language.to_value()
+            }
+            "identify-multiple-languages" => {
+                let settings = self.settings.lock().unwrap();
+                settings.identify_multiple_languages.to_value()
             }
             DEPRECATED_LATENCY_PROPERTY => {
                 let settings = self.settings.lock().unwrap();
@@ -879,6 +967,10 @@ impl ObjectImpl for Transcriber {
             "vocabulary-name" => {
                 let settings = self.settings.lock().unwrap();
                 settings.vocabulary.to_value()
+            }
+            "vocabulary-names" => {
+                let settings = self.settings.lock().unwrap();
+                settings.vocabularies.to_value()
             }
             "session-id" => {
                 let settings = self.settings.lock().unwrap();
@@ -903,6 +995,10 @@ impl ObjectImpl for Transcriber {
             "vocabulary-filter-name" => {
                 let settings = self.settings.lock().unwrap();
                 settings.vocabulary_filter.to_value()
+            }
+            "vocabulary-filter-names" => {
+                let settings = self.settings.lock().unwrap();
+                settings.vocabulary_filters.to_value()
             }
             "vocabulary-filter-method" => {
                 let settings = self.settings.lock().unwrap();
@@ -1090,6 +1186,7 @@ impl ChildProxyImpl for Transcriber {
             .map(|p| p.upcast())
     }
 }
+
 struct TranslationPadTask {
     pad: glib::subclass::ObjectImplRef<TranslateSrcPad>,
     elem: super::Transcriber,
@@ -1135,7 +1232,7 @@ impl TranslationPadTask {
             }
 
             needs_translate = TranslateSrcPad::needs_translation(
-                &elem_settings.language_code,
+                &elem_settings,
                 pad_settings.language_code.as_deref(),
             );
 
@@ -1146,7 +1243,6 @@ impl TranslationPadTask {
                 translation_loop = Some(TranslateLoop::new(
                     elem_imp,
                     pad,
-                    &elem_settings.language_code,
                     pad_settings.language_code.as_deref().unwrap(),
                     pad_settings.tokenization_method,
                     to_loop_rx,
@@ -1633,10 +1729,24 @@ impl TranslateSrcPad {
     }
 
     #[inline]
-    fn needs_translation(input_lang: &str, output_lang: Option<&str>) -> bool {
-        output_lang.map_or(false, |other| {
-            !input_lang.eq_ignore_ascii_case(other.as_ref())
-        })
+    fn needs_translation(elem_settings: &Settings, output_lang: Option<&str>) -> bool {
+        let Some(output_lang) = output_lang else {
+            return false;
+        };
+
+        if elem_settings.identify_language || elem_settings.identify_multiple_languages {
+            // TranslateLoop will determine on a case by case basis whether
+            // the Translate service must be called depending on the language
+            // detected by Transcribe.
+            return true;
+        }
+
+        // Transcript language is a 5 character localized language code: e.g. en-US
+        // Translate output language can be 2 (en) or 5 characters (en-US).
+        !elem_settings
+            .language_code
+            .to_ascii_lowercase()
+            .starts_with(&output_lang.to_ascii_lowercase())
     }
 
     #[inline]
@@ -1644,10 +1754,7 @@ impl TranslateSrcPad {
         elem_settings: &Settings,
         pad_settings: &TranslatePadSettings,
     ) -> gst::ClockTime {
-        if Self::needs_translation(
-            &elem_settings.language_code,
-            pad_settings.language_code.as_deref(),
-        ) {
+        if Self::needs_translation(elem_settings, pad_settings.language_code.as_deref()) {
             elem_settings.transcribe_latency + elem_settings.translate_latency
         } else {
             elem_settings.transcribe_latency
