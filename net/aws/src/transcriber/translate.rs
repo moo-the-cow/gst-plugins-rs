@@ -15,6 +15,7 @@ use aws_sdk_translate::error::ProvideErrorMetadata;
 use futures::channel::mpsc;
 use futures::prelude::*;
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::imp::TranslateSrcPad;
@@ -44,7 +45,6 @@ impl From<&TranscriptItem> for TranslatedItem {
 pub struct TranslateLoop {
     pad: glib::subclass::ObjectImplRef<TranslateSrcPad>,
     client: aws_translate::Client,
-    input_lang: String,
     output_lang: String,
     tokenization_method: TranslationTokenizationMethod,
     transcript_rx: mpsc::Receiver<Arc<Vec<TranscriptItem>>>,
@@ -55,7 +55,6 @@ impl TranslateLoop {
     pub fn new(
         imp: &super::imp::Transcriber,
         pad: &TranslateSrcPad,
-        input_lang: &str,
         output_lang: &str,
         tokenization_method: TranslationTokenizationMethod,
         transcript_rx: mpsc::Receiver<Arc<Vec<TranscriptItem>>>,
@@ -69,7 +68,6 @@ impl TranslateLoop {
         TranslateLoop {
             pad: pad.ref_counted(),
             client: aws_sdk_translate::Client::new(aws_config),
-            input_lang: input_lang.to_string(),
             output_lang: output_lang.to_string(),
             tokenization_method,
             transcript_rx,
@@ -110,11 +108,54 @@ impl TranslateLoop {
             }
 
             let mut ts_duration_list: Vec<(gst::ClockTime, gst::ClockTime)> = vec![];
-            let mut content: Vec<String> = vec![];
+            let mut content = String::new();
+            let mut content_lang = Option::<String>::None;
+            let mut needs_translation = false;
 
             let mut it = transcript_items.iter().peekable();
 
             while let Some(item) = it.next() {
+                let lang_changed = if !content.is_empty() {
+                    // Some items already buffered
+                    match (content_lang.as_ref(), item.lang_code.as_ref()) {
+                        (Some(clang), Some(ilang)) => {
+                            // Content and new item langs are defined
+                            !clang.eq_ignore_ascii_case(ilang.as_str())
+                        }
+                        (None, Some(_)) | (Some(_), None) => {
+                            // Content uses an undefined lang
+                            //    but new item's lang is defined
+                            // or Content uses a defined lang
+                            //    but incoming item's lang is undefined
+                            true
+                        }
+                        (None, None) => false,
+                    }
+                } else {
+                    false
+                };
+
+                if lang_changed
+                    && self
+                        .handle_transcript_items(
+                            &mut ts_duration_list,
+                            &mut content,
+                            needs_translation,
+                            content_lang.take(),
+                        )
+                        .await?
+                        .is_break()
+                {
+                    gst::info!(CAT, imp: self.pad, "exiting translation loop");
+                    break;
+                }
+
+                if content.is_empty() {
+                    // Either first item or content drained above
+                    content_lang = item.lang_code.as_ref().map(|lang| lang.to_string());
+                    needs_translation = self.needs_translation(content_lang.as_deref());
+                }
+
                 let suffix = match it.peek() {
                     Some(next_item) => {
                         if next_item.is_punctuation {
@@ -125,25 +166,65 @@ impl TranslateLoop {
                     }
                     None => "",
                 };
+
                 ts_duration_list.push((item.pts, item.duration));
-                content.push(match self.tokenization_method {
-                    Tokenization::None => format!("{}{}", item.content, suffix),
-                    Tokenization::SpanBased => {
+
+                let item_content =
+                    if needs_translation && self.tokenization_method == Tokenization::SpanBased {
                         format!("{SPAN_START}{}{SPAN_END}{}", item.content, suffix)
-                    }
-                });
+                    } else {
+                        format!("{}{}", item.content, suffix)
+                    };
+                content.push_str(&item_content);
             }
 
-            let content: String = content.join("");
+            if !content.is_empty()
+                && self
+                    .handle_transcript_items(
+                        &mut ts_duration_list,
+                        &mut content,
+                        needs_translation,
+                        content_lang.take(),
+                    )
+                    .await?
+                    .is_break()
+            {
+                gst::info!(CAT, imp: self.pad, "exiting translation loop");
+                break;
+            }
+        }
 
-            gst::debug!(CAT, imp: self.pad, "Translating {content} with {ts_duration_list:?}");
+        Ok(())
+    }
+
+    #[inline]
+    fn needs_translation(&self, lang: Option<&str>) -> bool {
+        let Some(lang) = lang else { return false };
+        !lang.to_ascii_lowercase().starts_with(&self.output_lang)
+    }
+
+    async fn handle_transcript_items(
+        &mut self,
+        ts_duration_list: &mut Vec<(gst::ClockTime, gst::ClockTime)>,
+        content: &mut String,
+        needs_translation: bool,
+        content_lang: Option<String>,
+    ) -> Result<ControlFlow<()>, gst::ErrorMessage> {
+        use std::mem;
+        use TranslationTokenizationMethod as Tokenization;
+
+        let output_text = if needs_translation {
+            gst::debug!(CAT, imp: self.pad,
+                "Translating: '{content}' from {content_lang:?} to {} with {ts_duration_list:?}",
+                self.output_lang,
+            );
 
             let translated_text = self
                 .client
                 .translate_text()
-                .set_source_language_code(Some(self.input_lang.clone()))
+                .set_source_language_code(content_lang)
                 .set_target_language_code(Some(self.output_lang.clone()))
-                .set_text(Some(content))
+                .set_text(Some(mem::take(content)))
                 .send()
                 .await
                 .map_err(|err| {
@@ -153,39 +234,43 @@ impl TranslateLoop {
                 })?
                 .translated_text;
 
-            gst::debug!(CAT, imp: self.pad, "Got translation {translated_text}");
+            gst::debug!(CAT, imp: self.pad, "Got translation: '{translated_text}'");
 
-            let translated_items = match self.tokenization_method {
-                Tokenization::None => {
-                    // Push translation as a single item
-                    let mut ts_duration_iter = ts_duration_list.into_iter().peekable();
+            translated_text
+        } else {
+            gst::debug!(CAT, imp: self.pad,
+                "Not translating: '{content}' from {content_lang:?} to {} with {ts_duration_list:?}",
+                self.output_lang,
+            );
 
-                    let &(first_pts, _) = ts_duration_iter.peek().expect("at least one item");
-                    let (last_pts, last_duration) =
-                        ts_duration_iter.last().expect("at least one item");
+            mem::take(content)
+        };
 
-                    vec![TranslatedItem {
-                        pts: first_pts,
-                        duration: last_pts.saturating_sub(first_pts) + last_duration,
-                        content: translated_text,
-                    }]
-                }
-                Tokenization::SpanBased => span_tokenize_items(&translated_text, ts_duration_list),
+        let translated_items =
+            if needs_translation && self.tokenization_method == Tokenization::SpanBased {
+                span_tokenize_items(&output_text, ts_duration_list.drain(..))
+            } else {
+                // Push translation as a single item
+                let mut ts_duration_iter = ts_duration_list.drain(..).peekable();
+
+                let &(first_pts, _) = ts_duration_iter.peek().expect("at least one item");
+                let (last_pts, last_duration) = ts_duration_iter.last().expect("at least one item");
+
+                vec![TranslatedItem {
+                    pts: first_pts,
+                    duration: last_pts.saturating_sub(first_pts) + last_duration,
+                    content: output_text,
+                }]
             };
 
-            gst::trace!(CAT, imp: self.pad, "Sending {translated_items:?}");
+        gst::trace!(CAT, imp: self.pad, "Sending {translated_items:?}");
 
-            if self.translate_tx.send(translated_items).await.is_err() {
-                gst::info!(
-                    CAT,
-                    imp: self.pad,
-                    "translation chan terminated, exiting translation loop"
-                );
-                break;
-            }
+        if self.translate_tx.send(translated_items).await.is_err() {
+            gst::info!(CAT, imp: self.pad, "translation chan terminated");
+            return Ok(ControlFlow::Break(()));
         }
 
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 }
 

@@ -25,9 +25,15 @@ use super::CAT;
 #[derive(Debug)]
 pub struct TranscriberSettings {
     lang_code: types::LanguageCode,
+    identify_lang: bool,
+    lang_options: Option<String>,
+    preferred_lang: Option<types::LanguageCode>,
+    identify_multi_lang: bool,
     sample_rate: i32,
     vocabulary: Option<String>,
+    vocabularies: Option<String>,
     vocabulary_filter: Option<String>,
+    vocabulary_filters: Option<String>,
     vocabulary_filter_method: types::VocabularyFilterMethod,
     session_id: Option<String>,
     results_stability: types::PartialResultsStability,
@@ -35,11 +41,22 @@ pub struct TranscriberSettings {
 
 impl TranscriberSettings {
     pub(super) fn from(settings: &Settings, sample_rate: i32) -> Self {
+        let preferred_lang = settings
+            .preferred_language
+            .as_ref()
+            .map(|pref_lang| pref_lang.as_str().into());
+
         TranscriberSettings {
             lang_code: settings.language_code.as_str().into(),
+            identify_lang: settings.identify_language,
+            lang_options: settings.language_options.clone(),
+            preferred_lang,
+            identify_multi_lang: settings.identify_multiple_languages,
             sample_rate,
             vocabulary: settings.vocabulary.clone(),
+            vocabularies: settings.vocabularies.clone(),
             vocabulary_filter: settings.vocabulary_filter.clone(),
+            vocabulary_filters: settings.vocabulary_filters.clone(),
             vocabulary_filter_method: settings.vocabulary_filter_method.into(),
             session_id: settings.session_id.clone(),
             results_stability: settings.results_stability.into(),
@@ -47,10 +64,11 @@ impl TranscriberSettings {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TranscriptItem {
     pub pts: gst::ClockTime,
     pub duration: gst::ClockTime,
+    pub lang_code: Option<types::LanguageCode>,
     pub content: String,
     pub is_punctuation: bool,
 }
@@ -58,6 +76,7 @@ pub struct TranscriptItem {
 impl TranscriptItem {
     pub fn from(
         item: types::Item,
+        lang_code: Option<types::LanguageCode>,
         lateness: gst::ClockTime,
         discont_offset: gst::ClockTime,
     ) -> Option<TranscriptItem> {
@@ -73,6 +92,7 @@ impl TranscriptItem {
         Some(TranscriptItem {
             pts: start_time,
             duration: end_time - start_time,
+            lang_code,
             content,
             is_punctuation: matches!(item.r#type, Some(types::ItemType::Punctuation)),
         })
@@ -100,7 +120,8 @@ pub struct TranscriberStream {
     imp: glib::subclass::ObjectImplRef<Transcriber>,
     output: aws_transcribe::operation::start_stream_transcription::StartStreamTranscriptionOutput,
     lateness: gst::ClockTime,
-    partial_index: usize,
+    last_stable_end_time: f64,
+    last_stable_is_punctuation: bool,
     discont_offset_tracker: Arc<Mutex<DiscontOffsetTracker>>,
 }
 
@@ -147,18 +168,42 @@ impl TranscriberStream {
 
         let mut transcribe_builder = client
             .start_stream_transcription()
-            .language_code(settings.lang_code)
             .media_sample_rate_hertz(settings.sample_rate)
             .media_encoding(types::MediaEncoding::Pcm)
             .enable_partial_results_stabilization(true)
             .partial_results_stability(settings.results_stability)
-            .set_vocabulary_name(settings.vocabulary)
             .set_session_id(settings.session_id);
 
-        if let Some(vocabulary_filter) = settings.vocabulary_filter {
+        // From the doc:
+        //
+        // > Note that you must include either LanguageCode or IdentifyLanguage or
+        // > IdentifyMultipleLanguages in your request. If you include more than one
+        // > of these parameters, your transcription job fails.
+        //
+        // https://docs.rs/aws-sdk-transcribestreaming/1.17.0/aws_sdk_transcribestreaming/operation/start_stream_transcription/builders/struct.StartStreamTranscriptionFluentBuilder.html#method.identify_language
+        if settings.identify_lang || settings.identify_multi_lang {
             transcribe_builder = transcribe_builder
-                .vocabulary_filter_name(vocabulary_filter)
-                .vocabulary_filter_method(settings.vocabulary_filter_method);
+                .set_language_options(settings.lang_options)
+                .set_preferred_language(settings.preferred_lang)
+                .identify_language(!settings.identify_multi_lang)
+                .identify_multiple_languages(settings.identify_multi_lang)
+                .set_vocabulary_names(settings.vocabularies);
+
+            if let Some(vocabulary_filters) = settings.vocabulary_filters {
+                transcribe_builder = transcribe_builder
+                    .vocabulary_filter_names(vocabulary_filters)
+                    .vocabulary_filter_method(settings.vocabulary_filter_method);
+            }
+        } else {
+            transcribe_builder = transcribe_builder
+                .language_code(settings.lang_code)
+                .set_vocabulary_name(settings.vocabulary);
+
+            if let Some(vocabulary_filter) = settings.vocabulary_filter {
+                transcribe_builder = transcribe_builder
+                    .vocabulary_filter_name(vocabulary_filter)
+                    .vocabulary_filter_method(settings.vocabulary_filter_method);
+            }
         }
 
         let output = transcribe_builder
@@ -175,12 +220,15 @@ impl TranscriberStream {
             imp: imp.ref_counted(),
             output,
             lateness,
-            partial_index: 0,
+            last_stable_end_time: 0.0f64,
+            last_stable_is_punctuation: false,
             discont_offset_tracker,
         })
     }
 
     pub async fn next(&mut self) -> Result<TranscriptEvent, gst::ErrorMessage> {
+        let lang_code = self.output.language_code().cloned();
+
         loop {
             let event = self
                 .output
@@ -199,8 +247,6 @@ impl TranscriberStream {
             };
 
             if let types::TranscriptResultStream::TranscriptEvent(transcript_evt) = event {
-                let mut ready_items = None;
-
                 if let Some(result) = transcript_evt
                     .transcript
                     .and_then(|transcript| transcript.results)
@@ -212,14 +258,17 @@ impl TranscriberStream {
                         .alternatives
                         .and_then(|mut alternatives| alternatives.drain(..).next())
                     {
-                        ready_items = alternative.items.and_then(|items| {
-                            self.get_ready_transcript_items(items, result.is_partial)
-                        });
-                    }
-                }
+                        if let Some(items) = alternative.items {
+                            let ready_items = self.get_ready_transcript_items(
+                                items,
+                                result.language_code.or_else(|| lang_code.clone()),
+                            );
 
-                if let Some(ready_items) = ready_items {
-                    return Ok(ready_items.into());
+                            if !ready_items.is_empty() {
+                                return Ok(ready_items.into());
+                            }
+                        }
+                    }
                 }
             } else {
                 gst::warning!(
@@ -234,57 +283,71 @@ impl TranscriberStream {
     /// Builds a list from the provided stable items.
     fn get_ready_transcript_items(
         &mut self,
-        mut items: Vec<types::Item>,
-        partial: bool,
-    ) -> Option<Vec<TranscriptItem>> {
-        if items.len() <= self.partial_index {
-            gst::error!(
-                CAT,
-                imp: self.imp,
-                "sanity check failed, alternative length {} < partial_index {}",
-                items.len(),
-                self.partial_index
-            );
-
-            if !partial {
-                self.partial_index = 0;
-            }
-
-            return None;
-        }
-
+        items: Vec<types::Item>,
+        lang_code: Option<types::LanguageCode>,
+    ) -> Vec<TranscriptItem> {
         let mut output = vec![];
 
-        for item in items.drain(self.partial_index..) {
+        // With language identification, we can receive several non-partial sub-segment
+        // results for individual sentences. E.g. starting from a segment with 3 sentences:
+        //
+        // - ... several partial results with some stabilized items.
+        // - partial result with all stable items for the segment (3 sentences).
+        // - non-partial sub-segment result with items & timestamps from 1st sentence.
+        // - non-partial sub-segment result with items & timestamps from 2nd sentence.
+        // - non-partial sub-segment result with items & timestamps from 3nd sentence.
+        //   end_time matches the end_time of the last stable item.
+        // - partial result for next segment...
+        //
+        // Also had the case of a non-partial segment followed by the same
+        // segment flagged as partial.
+        //
+        // We can't expect the items sequence to be stable anymore and skip already
+        // processed items based on the partial_index. The approach here consists in
+        // using the item timestamp to determine which item should be skipped.
+
+        for item in items {
             if !item.stable().unwrap_or(false) {
                 break;
             }
 
-            let discont_offset = self.discont_offset_tracker.lock().unwrap().discont_offset;
+            if item.start_time < self.last_stable_end_time {
+                gst::trace!(CAT, imp: self.imp, "Skipping earlier item starting @ {}", item.start_time);
+                continue;
+            }
 
-            let Some(item) = TranscriptItem::from(item, self.lateness, discont_offset) else {
+            let is_punctuation = item
+                .r#type()
+                .map_or(false, |typ| *typ == types::ItemType::Punctuation);
+            if is_punctuation && self.last_stable_is_punctuation {
+                gst::trace!(CAT, imp: self.imp, "Skipping punctuation {:?} because last item is a punctuation too", item.content);
+                continue;
+            }
+
+            let discont_offset = self.discont_offset_tracker.lock().unwrap().discont_offset;
+            let end_time = item.end_time;
+
+            let Some(item) =
+                TranscriptItem::from(item, lang_code.clone(), self.lateness, discont_offset)
+            else {
                 continue;
             };
+
             gst::debug!(
                 CAT,
                 imp: self.imp,
-                "Item is ready for queuing: {}, PTS {}",
+                "Item is ready for queuing: {}, PTS {}, lang {:?}",
                 item.content,
                 item.pts,
+                item.lang_code,
             );
 
-            self.partial_index += 1;
+            self.last_stable_end_time = end_time;
+            self.last_stable_is_punctuation = is_punctuation;
+
             output.push(item);
         }
 
-        if !partial {
-            self.partial_index = 0;
-        }
-
-        if output.is_empty() {
-            return None;
-        }
-
-        Some(output)
+        output
     }
 }
