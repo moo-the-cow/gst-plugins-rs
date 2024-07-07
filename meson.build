@@ -108,12 +108,14 @@ endforeach
 
 # kept in the same order as the `members` list in Cargo.toml
 plugins = {
-  'audiofx': {
-    'library': 'libgstrsaudiofx',
-    'examples': ['hrtfrender'],
-  },
+  'audiofx': {'library': 'libgstrsaudiofx'},
   'claxon': {'library': 'libgstclaxon'},
   # csound has a non-trivial external dependency, see below
+  'hrtf': {
+    'library': 'libgsthrtf',
+    'examples': ['hrtfrender'],
+    'extra-deps': {'libmysofa': ['>=1.0']},
+  },
   'lewton': {'library': 'libgstlewton'},
   'spotify': {'library': 'libgstspotify'},
 

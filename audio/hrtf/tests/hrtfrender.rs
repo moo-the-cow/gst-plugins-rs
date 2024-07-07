@@ -1,4 +1,4 @@
-// Copyright (C) 2021 Tomasz Andrzejak <andreiltd@gmail.com>
+// Copyright (C) 2021-2024 Tomasz Andrzejak <andreiltd@gmail.com>
 //
 // This Source Code Form is subject to the terms of the Mozilla Public License, v2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at
@@ -22,7 +22,7 @@ fn init() {
 
     INIT.call_once(|| {
         gst::init().unwrap();
-        gstrsaudiofx::plugin_register_static().expect("Failed to register rsaudiofx plugin");
+        gsthrtf::plugin_register_static().expect("Failed to register rsaudiofx plugin");
     });
 }
 
