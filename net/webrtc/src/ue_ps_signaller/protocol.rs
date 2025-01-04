@@ -271,8 +271,8 @@ pub struct IceCandidate {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, Debug)]
-
-#[serde(rename_all = "camelCase")]pub struct DisconnectPlayer {
+#[serde(rename_all = "camelCase")]
+pub struct DisconnectPlayer {
     /// The ID of the player to disconnect.
     pub player_id: String,
     /// An optional reason string to send to the player.
