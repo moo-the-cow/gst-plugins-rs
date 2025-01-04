@@ -76,7 +76,7 @@ pub struct PeerConnectionOptions {}
 #[derive(Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
-    /// The user defined peer connnection options
+    /// The user defined peer connection options
     pub peer_connection_options: Option<PeerConnectionOptions>,
     /// The signalling protocol version the signalling server is using
     pub protocol_version: Option<String>,
@@ -222,7 +222,7 @@ pub struct Offer {
     pub sdp: String,
     /// If being sent to a player this should be a valid player ID
     pub player_id: Option<String>,
-    /// Indiates that this offer is coming from an SFU.
+    /// Indicates that this offer is coming from an SFU.
     pub sfu: Option<bool>,
 }
 /// *
