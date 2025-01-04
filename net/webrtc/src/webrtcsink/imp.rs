@@ -5994,15 +5994,16 @@ pub(super) mod ue {
 
     impl ElementImpl for UePsWebRTCSink {
         fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
-            static ELEMENT_METADATA: LazyLock<gst::subclass::ElementMetadata> =
-                LazyLock::new(|| {
+            static ELEMENT_METADATA: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(
+                || {
                     gst::subclass::ElementMetadata::new(
                         "UePsWebRTCSink",
                         "Sink/Network/WebRTC",
                         "WebRTC sink for signalling on an Unreal Engine Pixelstreaming compliant Signalling Server",
                         "Romain Lamarche <lamarcheromain@gmail.com>",
                     )
-                });
+                },
+            );
 
             Some(&*ELEMENT_METADATA)
         }
