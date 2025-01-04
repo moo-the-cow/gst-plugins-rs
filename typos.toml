@@ -16,6 +16,10 @@ ths = "ths"
 ines = "ines"
 Ines = "Ines"
 
+# net/ue
+ue = "ue"
+Ue = "Ue"
+
 [files]
 extend-exclude = [
     "*.mcc",
