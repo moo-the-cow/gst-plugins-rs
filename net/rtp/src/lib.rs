@@ -40,6 +40,7 @@ mod mp4a;
 mod mp4g;
 mod opus;
 mod pcmau;
+mod vorbis;
 mod vp8;
 mod vp9;
 
@@ -91,6 +92,9 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
 
     pcmau::depay::register(plugin)?;
     pcmau::pay::register(plugin)?;
+
+    vorbis::depay::register(plugin)?;
+    vorbis::pay::register(plugin)?;
 
     vp8::depay::register(plugin)?;
     vp8::pay::register(plugin)?;
