@@ -365,6 +365,14 @@ impl State {
                 self.discont_pending = true;
             }
         } else {
+            let (cinternal, cexternal, cnum, cdenom) = imp.external_clock.calibration();
+            let base_external = gst::Clock::adjust_with_calibration(
+                observation_internal,
+                cinternal,
+                cexternal,
+                cnum,
+                cdenom,
+            );
             gst::debug!(
                 CAT,
                 imp = imp,
@@ -375,7 +383,13 @@ impl State {
             );
             new_pcr = MpegTsPcr::new(pcr);
             self.base_pcr = Some(new_pcr);
-            self.base_external = Some(observation_internal);
+            self.base_external = Some(base_external);
+            imp.external_clock
+                .set_calibration(observation_internal, base_external, 1, 1);
+            // Hack to flush out observations, we set the window-size to the
+            // same value
+            imp.external_clock
+                .set_window_size(imp.external_clock.window_size());
             self.discont_pending = true;
         }
         self.last_seen_pcr = Some(new_pcr);
@@ -386,11 +400,12 @@ impl State {
         &mut self,
         imp: &MpegTsLiveSource,
         header: &PacketHeader,
+        adaptation_field: Option<&AdaptionField>,
         payload: &[u8],
     ) -> Result<()> {
         // Read PAT or our selected program's PMT
         if header.pid == 0x00_00 {
-            self.pat_parser.push(header, payload);
+            self.pat_parser.push(header, adaptation_field, payload);
 
             loop {
                 match self.pat_parser.parse() {
@@ -405,10 +420,13 @@ impl State {
                             "Parsed PAT: {table_header:?} {table_syntax_section:?} {pat:?}"
                         );
 
-                        if pat.is_empty() {
+                        // Program number 0 is reserved for the NIT
+                        let num_non_nit_pats =
+                            pat.iter().filter(|pat| pat.program_num != 0).count();
+                        if num_non_nit_pats == 0 {
                             gst::warning!(CAT, imp = imp, "No programs in PAT");
                             continue;
-                        } else if pat.len() > 1 {
+                        } else if num_non_nit_pats > 1 {
                             gst::warning!(
                                     CAT,
                                     imp = imp,
@@ -416,7 +434,8 @@ impl State {
                                 );
                         }
 
-                        let selected_pat = &pat[0];
+                        // Get first non-NIT program here and select that
+                        let selected_pat = pat.iter().find(|pat| pat.program_num != 0).unwrap();
                         if header.pid == 0x00_00 && Some(selected_pat) != self.pat.as_ref() {
                             gst::trace!(
                                 CAT,
@@ -446,7 +465,7 @@ impl State {
                 }
             }
         } else if self.pat.as_ref().map(|pat| pat.program_map_pid) == Some(header.pid) {
-            self.pmt_parser.push(header, payload);
+            self.pmt_parser.push(header, adaptation_field, payload);
 
             loop {
                 match self.pmt_parser.parse() {
@@ -513,6 +532,8 @@ impl State {
             return Ok(());
         }
 
+        let mut adaptation_field = None;
+
         // Read adaptation field if present
         if header.afc & 0x2 != 0 {
             let length = reader.read_to::<u8>().context("af_length")? as usize;
@@ -523,22 +544,41 @@ impl State {
             let af = &af[..length];
             reader.skip(8 * length as u32).context("af")?;
 
-            // Parse adaption field and update PCR if it's the PID of our selected program
-            if self.pmt.as_ref().map(|pmt| pmt.pcr_pid) == Some(header.pid) {
-                let mut af_reader = BitReader::endian(af, BigEndian);
-                let adaptation_field = af_reader.parse::<AdaptionField>().context("af")?;
+            // Zero-byte adaption field is valid and can be just skipped over.
+            if !af.is_empty() {
+                // Parse adaption field and update PCR if it's the PID of our selected program
+                if self.pmt.as_ref().map(|pmt| pmt.pcr_pid) == Some(header.pid) {
+                    let mut af_reader = BitReader::endian(af, BigEndian);
+                    let af = af_reader.parse::<AdaptionField>().context("af")?;
 
-                // PCR present
-                if let Some(pcr) = adaptation_field.pcr {
-                    if let Some(monotonic_time) = monotonic_time {
-                        self.store_observation(imp, pcr, monotonic_time);
-                    } else {
-                        gst::warning!(
-                            CAT,
-                            imp = imp,
-                            "Can't handle PCR without packet capture time"
-                        );
+                    // PCR present
+                    if let Some(pcr) = af.pcr {
+                        if af.discontinuity_flag {
+                            gst::debug!(
+                                CAT,
+                                imp = imp,
+                                "Discontinuity signalled, resetting PCR observations"
+                            );
+
+                            self.base_pcr = None;
+                            self.base_external = None;
+                            self.last_seen_pcr = None;
+                        }
+
+                        if let Some(monotonic_time) = monotonic_time {
+                            self.store_observation(imp, pcr, monotonic_time);
+                        } else {
+                            gst::warning!(
+                                CAT,
+                                imp = imp,
+                                "Can't handle PCR without packet capture time"
+                            );
+                        }
+                    } else if af.discontinuity_flag {
+                        gst::debug!(CAT, imp = imp, "Discontinuity signalled");
                     }
+
+                    adaptation_field = Some(af);
                 }
             }
         }
@@ -550,9 +590,23 @@ impl State {
             if header.pid == 0x00_00
                 || self.pat.as_ref().map(|pat| pat.program_map_pid) == Some(header.pid)
             {
-                self.handle_section(imp, &header, new_payload)?;
+                self.handle_section(imp, &header, adaptation_field.as_ref(), new_payload)?;
             } else if let Some(stream) = self.streams.get_mut(&header.pid) {
-                stream.pes_parser.push(&header, new_payload);
+                if adaptation_field
+                    .as_ref()
+                    .is_some_and(|af| af.discontinuity_flag)
+                {
+                    gst::debug!(
+                        CAT,
+                        imp = imp,
+                        "Discontinuity signalled for PID {}, forwarding discont",
+                        header.pid,
+                    );
+                }
+
+                stream
+                    .pes_parser
+                    .push(&header, adaptation_field.as_ref(), new_payload);
 
                 loop {
                     match stream.pes_parser.parse() {

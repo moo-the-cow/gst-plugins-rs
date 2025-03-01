@@ -325,6 +325,9 @@ struct SessionInner {
     codecs: Option<BTreeMap<i32, Codec>>,
 
     stats_collection_handle: Option<tokio::task::JoinHandle<()>>,
+
+    navigation_handler: Option<NavigationEventHandler>,
+    control_events_handler: Option<ControlRequestHandler>,
 }
 
 #[derive(Clone)]
@@ -364,8 +367,6 @@ struct State {
     video_serial: u32,
     streams: HashMap<String, InputStream>,
     discoveries: HashMap<String, Vec<DiscoveryInfo>>,
-    navigation_handler: Option<NavigationEventHandler>,
-    control_events_handler: Option<ControlRequestHandler>,
     signaller_signals: Option<SignallerSignals>,
     finalizing_sessions: Arc<(Mutex<HashSet<String>>, Condvar)>,
     #[cfg(feature = "web_server")]
@@ -494,12 +495,12 @@ struct PipelineWrapper(gst::Pipeline);
 // This is simply used to hold references to the inner items.
 #[allow(dead_code)]
 #[derive(Debug)]
-struct NavigationEventHandler((glib::SignalHandlerId, WebRTCDataChannel));
+struct NavigationEventHandler((Option<glib::SignalHandlerId>, WebRTCDataChannel));
 
 // Structure to generate arbitrary upstream events from a WebRTCDataChannel
 #[allow(dead_code)]
 #[derive(Debug)]
-struct ControlRequestHandler((glib::SignalHandlerId, WebRTCDataChannel));
+struct ControlRequestHandler((Option<glib::SignalHandlerId>, WebRTCDataChannel));
 
 /// Our instance structure
 #[derive(Default)]
@@ -567,8 +568,6 @@ impl Default for State {
             video_serial: 0,
             streams: HashMap::new(),
             discoveries: HashMap::new(),
-            navigation_handler: None,
-            control_events_handler: None,
             signaller_signals: Default::default(),
             finalizing_sessions: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
             #[cfg(feature = "web_server")]
@@ -1292,6 +1291,8 @@ impl SessionInner {
             stats_sigid: None,
             codecs: None,
             stats_collection_handle: None,
+            navigation_handler: None,
+            control_events_handler: None,
         }
     }
 
@@ -1597,7 +1598,7 @@ impl NavigationEventHandler {
         let session_id = session_id.to_string();
 
         Self((
-            channel.connect_closure(
+            Some(channel.connect_closure(
                 "on-message-string",
                 false,
                 glib::closure!(
@@ -1609,9 +1610,16 @@ impl NavigationEventHandler {
                         create_navigation_event(element, msg, &session_id);
                     }
                 ),
-            ),
+            )),
             channel,
         ))
+    }
+}
+
+impl Drop for NavigationEventHandler {
+    fn drop(&mut self) {
+        self.0 .1.disconnect(self.0 .0.take().unwrap());
+        self.0 .1.close();
     }
 }
 
@@ -1630,7 +1638,7 @@ impl ControlRequestHandler {
         let session_id = session_id.to_string();
 
         Self((
-            channel.connect_closure(
+            Some(channel.connect_closure(
                 "on-message-string",
                 false,
                 glib::closure!(
@@ -1658,9 +1666,16 @@ impl ControlRequestHandler {
                         }
                     }
                 ),
-            ),
+            )),
             channel,
         ))
+    }
+}
+
+impl Drop for ControlRequestHandler {
+    fn drop(&mut self) {
+        self.0 .1.disconnect(self.0 .0.take().unwrap());
+        self.0 .1.close();
     }
 }
 
@@ -2764,7 +2779,12 @@ impl BaseWebRTCSink {
             return;
         };
 
-        if let Some(ref handler) = state.control_events_handler {
+        let Some(session) = state.sessions.get(session_id) else {
+            return;
+        };
+        let session = session.0.lock().unwrap();
+
+        if let Some(ref handler) = session.control_events_handler {
             for meta in utils::serialize_meta(buffer, &settings.forward_metas) {
                 match serde_json::to_string(&utils::InfoMessage {
                     mid: mid.to_owned(),
@@ -2898,7 +2918,7 @@ impl BaseWebRTCSink {
                         #[strong]
                         session_id,
                         move |_webrtcbin: gst::Element, _bin: gst::Bin, e: gst::Element| {
-                            if e.factory().map_or(false, |f| f.name() == "rtprtxsend") {
+                            if e.factory().is_some_and(|f| f.name() == "rtprtxsend") {
                                 if e.has_property_with_type("stuffing-kbps", i32::static_type()) {
                                     element.imp().set_rtptrxsend(&session_id, e);
                                 } else {
@@ -2927,7 +2947,7 @@ impl BaseWebRTCSink {
                 #[watch]
                 element,
                 move |_webrtcbin: gst::Element, _bin: gst::Bin, e: gst::Element| {
-                    if e.factory().map_or(false, |f| f.name() == "nicesink") {
+                    if e.factory().is_some_and(|f| f.name() == "nicesink") {
                         let sinkpad = e.static_pad("sink").unwrap();
 
                         let session_id = session_id.clone();
@@ -3372,20 +3392,26 @@ impl BaseWebRTCSink {
 
                 if enable_data_channel_navigation {
                     let mut state = this.state.lock().unwrap();
-                    state.navigation_handler = Some(NavigationEventHandler::new(
-                        &element,
-                        &webrtcbin,
-                        &session_id,
-                    ));
+                    if let Some(session) = state.sessions.get_mut(&session_id) {
+                        let mut session = session.0.lock().unwrap();
+                        session.navigation_handler = Some(NavigationEventHandler::new(
+                            &element,
+                            &webrtcbin,
+                            &session_id,
+                        ));
+                    }
                 }
 
                 if enable_control_data_channel {
                     let mut state = this.state.lock().unwrap();
-                    state.control_events_handler = Some(ControlRequestHandler::new(
-                        &element,
-                        &webrtcbin,
-                        &session_id,
-                    ));
+                    if let Some(session) = state.sessions.get_mut(&session_id) {
+                        let mut session = session.0.lock().unwrap();
+                        session.control_events_handler = Some(ControlRequestHandler::new(
+                            &element,
+                            &webrtcbin,
+                            &session_id,
+                        ));
+                    }
                 }
 
                 // This is intentionally emitted with the pipeline in the Ready state,
@@ -5720,6 +5746,8 @@ pub(super) mod aws {
 
     impl ObjectImpl for AwsKvsWebRTCSink {
         fn constructed(&self) {
+            self.parent_constructed();
+
             let element = self.obj();
             let ws = element
                 .upcast_ref::<crate::webrtcsink::BaseWebRTCSink>()
@@ -5769,6 +5797,8 @@ pub(super) mod whip {
 
     impl ObjectImpl for WhipWebRTCSink {
         fn constructed(&self) {
+            self.parent_constructed();
+
             let element = self.obj();
             let ws = element
                 .upcast_ref::<crate::webrtcsink::BaseWebRTCSink>()
@@ -5818,6 +5848,8 @@ pub(super) mod livekit {
 
     impl ObjectImpl for LiveKitWebRTCSink {
         fn constructed(&self) {
+            self.parent_constructed();
+
             let element = self.obj();
             let ws = element
                 .upcast_ref::<crate::webrtcsink::BaseWebRTCSink>()
@@ -5910,6 +5942,8 @@ pub(super) mod janus {
     #[glib::derived_properties]
     impl ObjectImpl for JanusVRWebRTCSink {
         fn constructed(&self) {
+            self.parent_constructed();
+
             let settings = self.settings.lock().unwrap();
             let element = self.obj();
             let ws = element

@@ -12,7 +12,7 @@ use anyhow::{anyhow, Error};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use std::sync::LazyLock;
@@ -47,20 +47,92 @@ enum TargetPassthroughState {
     Disabled,
 }
 
+#[derive(Debug)]
+enum PassthroughState {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug)]
+enum CaptionChannelUpdate {
+    Upsert(HashSet<String>),
+    Remove,
+}
+
+#[derive(Debug)]
+enum CustomChannelUpdate {
+    Upsert(String),
+    Remove,
+}
+
+fn parse_language_pair(
+    mux_method: MuxMethod,
+    key: &str,
+    value: &gst::glib::Value,
+) -> Result<(String, HashSet<String>), Error> {
+    let lowercased_key = key.to_lowercase();
+    Ok(match mux_method {
+        MuxMethod::Cea608 => {
+            if ["cc1", "cc3"].contains(&lowercased_key.as_str()) {
+                (
+                    value.get::<String>()?,
+                    HashSet::from([lowercased_key.to_string()]),
+                )
+            } else if let Ok(caption_stream) = value.get::<String>() {
+                if !["cc1", "cc3"].contains(&caption_stream.as_str()) {
+                    anyhow::bail!(
+                        "Unknown 608 channel {}, valid values are cc1, cc3",
+                        caption_stream
+                    );
+                }
+                (key.to_string(), HashSet::from([caption_stream]))
+            } else {
+                anyhow::bail!("Unknown 608 channel/language {}", key);
+            }
+        }
+        MuxMethod::Cea708 => {
+            if let Ok(caption_stream) = value.get::<String>() {
+                (key.to_string(), HashSet::from([caption_stream]))
+            } else if let Ok(caption_streams) = value.get::<gst::List>() {
+                let mut streams = HashSet::new();
+                for s in caption_streams.iter() {
+                    let service = s.get::<String>()?;
+                    if ["cc1", "cc3"].contains(&service.as_str()) || service.starts_with("708_") {
+                        streams.insert(service);
+                    } else {
+                        anyhow::bail!(
+                            "Unknown 708 service {}, valid values are cc1, cc3 or 708_*",
+                            key
+                        );
+                    }
+                }
+                (key.to_string(), streams)
+            } else {
+                anyhow::bail!("Unknown 708 translation language field {}", key);
+            }
+        }
+    })
+}
+
 /* One per language, including original */
-struct TranscriptionChannel {
+#[derive(Clone)]
+struct CaptionChannel {
     bin: gst::Bin,
     textwrap: gst::Element,
     tttoceax08: gst::Element,
     language: String,
     ccmux_pad_name: String,
     cccapsfilter: gst::Element,
+    caption_streams: HashSet<String>,
 }
 
-struct SynthesisChannel {
+#[derive(Clone)]
+struct CustomOutputChannel {
+    bin_description: String,
     bin: gst::Bin,
     language: String,
     latency: gst::ClockTime,
+    suffix: String,
 }
 
 /* Locking order: State, Settings, PadState, PadSettings */
@@ -228,13 +300,17 @@ impl TranscriberBin {
         state: &State,
         pad_state: &TranscriberSinkPadState,
     ) -> Result<(), Error> {
-        for (language, bin) in Iterator::chain(
+        for (language, bin) in itertools::chain!(
             pad_state
-                .transcription_channels
+                .caption_channels
                 .values()
                 .map(|c| (c.language.as_str(), c.bin.clone())),
             pad_state
                 .synthesis_channels
+                .values()
+                .map(|c| (c.language.as_str(), c.bin.clone())),
+            pad_state
+                .subtitle_channels
                 .values()
                 .map(|c| (c.language.as_str(), c.bin.clone())),
         ) {
@@ -250,12 +326,21 @@ impl TranscriberBin {
         pad_state: &TranscriberSinkPadState,
         pad_settings: &TranscriberSinkPadSettings,
     ) -> Result<(), Error> {
-        for channel in pad_state.transcription_channels.values() {
+        for channel in pad_state.caption_channels.values() {
             pad_state.link_transcription_channel(channel, state, pad_settings.passthrough)?;
         }
 
-        for channel in pad_state.synthesis_channels.values() {
-            pad_state.expose_synthesis_pads(&self.obj(), state, channel)?;
+        for channel in itertools::chain!(
+            pad_state.synthesis_channels.values(),
+            pad_state.subtitle_channels.values()
+        ) {
+            self.expose_custom_output_pads(
+                &pad_state.transcription_bin,
+                &state.transcription_bin,
+                &state.internal_bin,
+                pad_state.serial,
+                channel,
+            )?;
         }
 
         Ok(())
@@ -266,7 +351,7 @@ impl TranscriberBin {
         lang: &str,
         accumulate_time: gst::ClockTime,
         bin_description: &str,
-    ) -> Result<SynthesisChannel, Error> {
+    ) -> Result<CustomOutputChannel, Error> {
         let bin = gst::Bin::new();
         let queue = gst::ElementFactory::make("queue").build()?;
         let textwrap = gst::ElementFactory::make("textwrap").build()?;
@@ -295,10 +380,49 @@ impl TranscriberBin {
         let srcpad = gst::GhostPad::with_target(&synthesizer.static_pad("src").unwrap()).unwrap();
         bin.add_pad(&srcpad)?;
 
-        Ok(SynthesisChannel {
+        Ok(CustomOutputChannel {
+            bin_description: bin_description.to_string(),
             bin,
             language: String::from(lang),
             latency,
+            suffix: "synthesis".to_string(),
+        })
+    }
+
+    fn construct_subtitle_channel(
+        &self,
+        lang: &str,
+        bin_description: &str,
+    ) -> Result<CustomOutputChannel, Error> {
+        let bin = gst::Bin::new();
+        let queue = gst::ElementFactory::make("queue").build()?;
+        let processor = gst::parse::bin_from_description_full(
+            bin_description,
+            true,
+            None,
+            gst::ParseFlags::NO_SINGLE_ELEMENT_BINS,
+        )?;
+
+        let latency = query_latency(&processor)?;
+
+        bin.add_many([&queue, &processor])?;
+        gst::Element::link_many([&queue, &processor])?;
+
+        queue.set_property("max-size-buffers", 0u32);
+        queue.set_property("max-size-time", 0u64);
+
+        let sinkpad = gst::GhostPad::with_target(&queue.static_pad("sink").unwrap()).unwrap();
+        bin.add_pad(&sinkpad)?;
+
+        let srcpad = gst::GhostPad::with_target(&processor.static_pad("src").unwrap()).unwrap();
+        bin.add_pad(&srcpad)?;
+
+        Ok(CustomOutputChannel {
+            bin_description: bin_description.to_string(),
+            bin,
+            language: String::from(lang),
+            latency,
+            suffix: "subtitle".to_string(),
         })
     }
 
@@ -306,8 +430,8 @@ impl TranscriberBin {
         &self,
         lang: &str,
         mux_method: MuxMethod,
-        caption_streams: Vec<String>,
-    ) -> Result<TranscriptionChannel, Error> {
+        caption_streams: HashSet<String>,
+    ) -> Result<CaptionChannel, Error> {
         let bin = gst::Bin::new();
         let queue = gst::ElementFactory::make("queue").build()?;
         let textwrap = gst::ElementFactory::make("textwrap").build()?;
@@ -318,7 +442,7 @@ impl TranscriberBin {
                 }
                 (
                     gst::ElementFactory::make("tttocea608").build()?,
-                    caption_streams[0].clone(),
+                    caption_streams.iter().next().unwrap().clone(),
                 )
             }
             MuxMethod::Cea708 => {
@@ -396,13 +520,14 @@ impl TranscriberBin {
         bin.add_pad(&sinkpad)?;
         bin.add_pad(&srcpad)?;
 
-        Ok(TranscriptionChannel {
+        Ok(CaptionChannel {
             bin,
             textwrap,
             tttoceax08,
             language: String::from(lang),
             ccmux_pad_name,
             cccapsfilter,
+            caption_streams,
         })
     }
 
@@ -661,7 +786,7 @@ impl TranscriberBin {
         for pad in state.audio_sink_pads.values() {
             let ps = pad.imp().state.lock().unwrap();
             if let Ok(pad_state) = ps.as_ref() {
-                for channel in pad_state.transcription_channels.values() {
+                for channel in pad_state.caption_channels.values() {
                     channel.cccapsfilter.set_property("caps", &caps);
                 }
             }
@@ -767,6 +892,11 @@ impl TranscriberBin {
         state: &mut State,
         pad_state: &mut TranscriberSinkPadState,
     ) {
+        if matches!(pad_state.passthrough_state, PassthroughState::Enabled) {
+            gst::log!(CAT, obj = pad, "passthrough was already enabled");
+            return;
+        }
+
         gst::debug!(CAT, imp = self, "disabling transcription bin");
 
         let bin_sink_pad = state.transcription_bin.static_pad(&pad.name()).unwrap();
@@ -778,7 +908,7 @@ impl TranscriberBin {
             pad_state.audio_tee.release_request_pad(&audio_tee_pad);
         }
 
-        for channel in pad_state.transcription_channels.values() {
+        for channel in pad_state.caption_channels.values() {
             let srcpad = pad_state
                 .transcription_bin
                 .static_pad(&format!("src_{}", channel.language))
@@ -795,6 +925,9 @@ impl TranscriberBin {
             .transcription_bin
             .set_state(gst::State::Null)
             .unwrap();
+
+        pad_state.target_passthrough_state = TargetPassthroughState::None;
+        pad_state.passthrough_state = PassthroughState::Enabled;
     }
 
     fn enable_transcription_bin(
@@ -803,9 +936,14 @@ impl TranscriberBin {
         state: &mut State,
         pad_state: &mut TranscriberSinkPadState,
     ) {
+        if matches!(pad_state.passthrough_state, PassthroughState::Disabled) {
+            gst::log!(CAT, imp = sinkpad, "passthrough was already disabled");
+            return;
+        }
+
         gst::debug!(CAT, imp = sinkpad, "enabling transcription bin");
 
-        for channel in pad_state.transcription_channels.values() {
+        for channel in pad_state.caption_channels.values() {
             let srcpad = pad_state
                 .transcription_bin
                 .static_pad(&format!("src_{}", channel.language))
@@ -841,6 +979,7 @@ impl TranscriberBin {
             .unwrap();
         audio_tee_pad.link(&transcription_sink_pad).unwrap();
         pad_state.target_passthrough_state = TargetPassthroughState::None;
+        pad_state.passthrough_state = PassthroughState::Disabled;
     }
 
     fn block_and_update(
@@ -891,7 +1030,6 @@ impl TranscriberBin {
                         match pad_state.target_passthrough_state {
                             TargetPassthroughState::Enabled => {
                                 imp.disable_transcription_bin(pad, state, pad_state);
-                                pad_state.target_passthrough_state = TargetPassthroughState::None;
                                 // Now that we are done, make sure that this is reflected in our settings
                                 let notify = {
                                     let mut pad_settings = pad_imp.settings.lock().unwrap();
@@ -950,7 +1088,7 @@ impl TranscriberBin {
             pad
         );
 
-        for channel in pad_state.transcription_channels.values() {
+        for channel in pad_state.caption_channels.values() {
             match mux_method {
                 MuxMethod::Cea608 => channel.tttoceax08.set_property("mode", mode),
                 MuxMethod::Cea708 => match mode {
@@ -1017,16 +1155,20 @@ impl TranscriberBin {
         pad_state: &mut TranscriberSinkPadState,
         pad_settings: &TranscriberSinkPadSettings,
     ) -> Result<(), Error> {
-        self.construct_transcription_channels(pad_settings, mux_method, pad_state)
+        self.construct_caption_channels(pad_settings, mux_method, pad_state)
             .unwrap();
 
         self.construct_synthesis_channels(accumulate_time, pad_settings, pad_state)
             .unwrap();
 
+        self.construct_subtitle_channels(pad_settings, pad_state)
+            .unwrap();
+
         for k in pad_state
-            .transcription_channels
+            .caption_channels
             .keys()
             .chain(pad_state.synthesis_channels.keys())
+            .chain(pad_state.subtitle_channels.keys())
         {
             use std::collections::hash_map::Entry::*;
             if let Vacant(e) = pad_state.language_tees.entry(k.clone()) {
@@ -1077,9 +1219,11 @@ impl TranscriberBin {
     ) -> Result<(), Error> {
         pad_state.unlink_language_tees(self.obj().as_ref(), state, pad_state);
 
-        self.tear_down_transcription_channels(state, pad_state)?;
+        self.tear_down_caption_channels(state, pad_state)?;
 
-        self.tear_down_synthesis_channels(&self.obj(), state, pad_state)?;
+        self.tear_down_synthesis_channels(state, pad_state)?;
+
+        self.tear_down_subtitle_channels(state, pad_state)?;
 
         for (language, tee) in pad_state.language_tees.drain() {
             if let Some(filter) = pad_state.language_filters.remove(&language) {
@@ -1096,64 +1240,138 @@ impl TranscriberBin {
         Ok(())
     }
 
-    fn tear_down_synthesis_channels(
+    fn tear_down_custom_output_channel(
         &self,
-        topbin: &super::TranscriberBin,
-        state: &State,
-        pad_state: &mut TranscriberSinkPadState,
+        channel: CustomOutputChannel,
+        pad_transcription_bin: &gst::Bin,
+        transcription_bin: &gst::Bin,
+        internal_bin: &gst::Bin,
+        serial: Option<u32>,
     ) -> Result<(), Error> {
-        for channel in pad_state.synthesis_channels.values() {
-            let mut pad_name = format!("src_synthesis_{}", channel.language);
-            let srcpad = pad_state.transcription_bin.static_pad(&pad_name).unwrap();
+        let mut pad_name = format!("src_{}_{}", channel.suffix, channel.language);
+        let srcpad = pad_transcription_bin.static_pad(&pad_name).unwrap();
 
-            let _ = pad_state.transcription_bin.remove_pad(&srcpad);
+        let _ = pad_transcription_bin.remove_pad(&srcpad);
 
-            pad_state.transcription_bin.remove(&channel.bin)?;
+        let channel_sinkpad = channel.bin.static_pad("sink").unwrap();
 
-            if let Some(serial) = pad_state.serial {
-                pad_name = format!("{}_{}", pad_name, serial);
+        if let Some(tee_srcpad) = channel_sinkpad.peer() {
+            let _ = tee_srcpad.unlink(&channel_sinkpad);
+            if let Some(tee) = tee_srcpad
+                .parent()
+                .and_then(|p| p.downcast::<gst::Element>().ok())
+            {
+                let _ = tee.remove_pad(&tee_srcpad);
             }
-            let srcpad = state.transcription_bin.static_pad(&pad_name).unwrap();
-            let _ = state.transcription_bin.remove_pad(&srcpad);
-
-            let srcpad = state.internal_bin.static_pad(&pad_name).unwrap();
-            let _ = state.internal_bin.remove_pad(&srcpad);
-            let srcpad = topbin.static_pad(&pad_name).unwrap();
-            let _ = topbin.remove_pad(&srcpad);
         }
 
-        pad_state.synthesis_channels.clear();
+        pad_transcription_bin.remove(&channel.bin)?;
+
+        let _ = channel.bin.set_state(gst::State::Null);
+
+        if let Some(serial) = serial {
+            pad_name = format!("{}_{}", pad_name, serial);
+        }
+        let srcpad = transcription_bin.static_pad(&pad_name).unwrap();
+        let _ = transcription_bin.remove_pad(&srcpad);
+
+        let srcpad = internal_bin.static_pad(&pad_name).unwrap();
+        let _ = internal_bin.remove_pad(&srcpad);
+        let srcpad = self.obj().static_pad(&pad_name).unwrap();
+        let _ = self.obj().remove_pad(&srcpad);
 
         Ok(())
     }
 
-    fn tear_down_transcription_channels(
+    fn tear_down_caption_channel(
+        &self,
+        channel: CaptionChannel,
+        pad_transcription_bin: &gst::Bin,
+        ccmux: &gst::Element,
+    ) -> Result<(), Error> {
+        let channel_sinkpad = channel.bin.static_pad("sink").unwrap();
+
+        if let Some(tee_srcpad) = channel_sinkpad.peer() {
+            let _ = tee_srcpad.unlink(&channel_sinkpad);
+            if let Some(tee) = tee_srcpad
+                .parent()
+                .and_then(|p| p.downcast::<gst::Element>().ok())
+            {
+                let _ = tee.remove_pad(&tee_srcpad);
+            }
+        }
+
+        let srcpad = pad_transcription_bin
+            .static_pad(&format!("src_{}", channel.language))
+            .unwrap();
+
+        if let Some(peer) = srcpad.peer() {
+            // The source pad might not have been linked to the muxer initially, for
+            // instance in case of a collision with another source pad's
+            // translation-languages mapping
+            if peer.parent().and_downcast_ref::<gst::Element>() == Some(ccmux) {
+                srcpad.unlink(&peer)?;
+                ccmux.release_request_pad(&peer);
+            }
+        }
+
+        let _ = pad_transcription_bin.remove_pad(&srcpad);
+
+        pad_transcription_bin.remove(&channel.bin)?;
+
+        let _ = channel.bin.set_state(gst::State::Null);
+
+        Ok(())
+    }
+
+    fn tear_down_synthesis_channels(
         &self,
         state: &State,
         pad_state: &mut TranscriberSinkPadState,
     ) -> Result<(), Error> {
-        for channel in pad_state.transcription_channels.values() {
-            let srcpad = pad_state
-                .transcription_bin
-                .static_pad(&format!("src_{}", channel.language))
-                .unwrap();
-
-            if let Some(peer) = srcpad.peer() {
-                // The source pad might not have been linked to the muxer initially, for
-                // instance in case of a collision with another source pad's
-                // translation-languages mapping
-                if peer.parent().and_downcast_ref::<gst::Element>() == Some(state.ccmux.as_ref()) {
-                    srcpad.unlink(&peer)?;
-                    state.ccmux.release_request_pad(&peer);
-                }
-            }
-
-            let _ = pad_state.transcription_bin.remove_pad(&srcpad);
-
-            pad_state.transcription_bin.remove(&channel.bin)?;
+        let channels: Vec<_> = pad_state.synthesis_channels.drain().collect();
+        for (_, channel) in channels {
+            self.tear_down_custom_output_channel(
+                channel,
+                &pad_state.transcription_bin,
+                &state.transcription_bin,
+                &state.internal_bin,
+                pad_state.serial,
+            )?;
         }
 
-        pad_state.transcription_channels.clear();
+        Ok(())
+    }
+
+    fn tear_down_subtitle_channels(
+        &self,
+        state: &State,
+        pad_state: &mut TranscriberSinkPadState,
+    ) -> Result<(), Error> {
+        let channels: Vec<_> = pad_state.subtitle_channels.drain().collect();
+        for (_, channel) in channels {
+            self.tear_down_custom_output_channel(
+                channel,
+                &pad_state.transcription_bin,
+                &state.transcription_bin,
+                &state.internal_bin,
+                pad_state.serial,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn tear_down_caption_channels(
+        &self,
+        state: &State,
+        pad_state: &mut TranscriberSinkPadState,
+    ) -> Result<(), Error> {
+        let channels: Vec<_> = pad_state.caption_channels.drain().collect();
+
+        for (_, channel) in channels {
+            self.tear_down_caption_channel(channel, &pad_state.transcription_bin, &state.ccmux)?;
+        }
 
         Ok(())
     }
@@ -1181,7 +1399,29 @@ impl TranscriberBin {
         Ok(())
     }
 
-    fn construct_transcription_channels(
+    fn construct_subtitle_channels(
+        &self,
+        pad_settings: &TranscriberSinkPadSettings,
+        pad_state: &mut TranscriberSinkPadState,
+    ) -> Result<(), Error> {
+        if let Some(ref map) = pad_settings.subtitle_languages {
+            for (language, value) in map.iter() {
+                let bin_description = value.get::<String>()?;
+                pad_state.subtitle_channels.insert(
+                    language.to_string(),
+                    self.construct_subtitle_channel(language, &bin_description)?,
+                );
+            }
+
+            for channel in pad_state.subtitle_channels.values() {
+                pad_state.transcription_bin.add(&channel.bin)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn construct_caption_channels(
         &self,
         settings: &TranscriberSinkPadSettings,
         mux_method: MuxMethod,
@@ -1189,46 +1429,9 @@ impl TranscriberBin {
     ) -> Result<(), Error> {
         if let Some(ref map) = settings.translation_languages {
             for (key, value) in map.iter() {
-                let key = key.to_lowercase();
-                let (language_code, caption_streams) = match mux_method {
-                    MuxMethod::Cea608 => {
-                        if ["cc1", "cc3"].contains(&key.as_str()) {
-                            (value.get::<String>()?, vec![key.to_string()])
-                        } else if let Ok(caption_stream) = value.get::<String>() {
-                            if !["cc1", "cc3"].contains(&caption_stream.as_str()) {
-                                anyhow::bail!(
-                                    "Unknown 608 channel {}, valid values are cc1, cc3",
-                                    caption_stream
-                                );
-                            }
-                            (key, vec![caption_stream])
-                        } else {
-                            anyhow::bail!("Unknown 608 channel/language {}", key);
-                        }
-                    }
-                    MuxMethod::Cea708 => {
-                        if let Ok(caption_stream) = value.get::<String>() {
-                            (key, vec![caption_stream])
-                        } else if let Ok(caption_streams) = value.get::<gst::List>() {
-                            let mut streams = vec![];
-                            for s in caption_streams.iter() {
-                                let service = s.get::<String>()?;
-                                if ["cc1", "cc3"].contains(&service.as_str())
-                                    || service.starts_with("708_")
-                                {
-                                    streams.push(service);
-                                } else {
-                                    anyhow::bail!("Unknown 708 service {}, valid values are cc1, cc3 or 708_*", key);
-                                }
-                            }
-                            (key, streams)
-                        } else {
-                            anyhow::bail!("Unknown 708 translation language field {}", key);
-                        }
-                    }
-                };
+                let (language_code, caption_streams) = parse_language_pair(mux_method, key, value)?;
 
-                pad_state.transcription_channels.insert(
+                pad_state.caption_channels.insert(
                     language_code.to_owned(),
                     self.construct_transcription_channel(
                         &language_code,
@@ -1239,17 +1442,591 @@ impl TranscriberBin {
             }
         } else {
             let caption_streams = match mux_method {
-                MuxMethod::Cea608 => vec!["cc1".to_string()],
-                MuxMethod::Cea708 => vec!["cc1".to_string(), "708_1".to_string()],
+                MuxMethod::Cea608 => HashSet::from(["cc1".to_string()]),
+                MuxMethod::Cea708 => HashSet::from(["cc1".to_string(), "708_1".to_string()]),
             };
-            pad_state.transcription_channels.insert(
+            pad_state.caption_channels.insert(
                 "transcript".to_string(),
                 self.construct_transcription_channel("transcript", mux_method, caption_streams)?,
             );
         }
 
-        for channel in pad_state.transcription_channels.values() {
+        for channel in pad_state.caption_channels.values() {
             pad_state.transcription_bin.add(&channel.bin)?;
+        }
+
+        Ok(())
+    }
+
+    fn prepare_caption_channel_updates(
+        &self,
+        state: &State,
+        pad_state: &mut TranscriberSinkPadState,
+        settings: &TranscriberSinkPadSettings,
+    ) -> Result<(Vec<CaptionChannel>, Vec<CaptionChannel>), Error> {
+        let mut updates = HashMap::new();
+        let mut old_languages: HashSet<String> =
+            pad_state.caption_channels.keys().cloned().collect();
+
+        let translation_languages =
+            settings
+                .translation_languages
+                .clone()
+                .unwrap_or(match state.mux_method {
+                    MuxMethod::Cea608 => gst::Structure::builder("languages")
+                        .field("transcript", "cc1")
+                        .build(),
+                    MuxMethod::Cea708 => gst::Structure::builder("languages")
+                        .field(
+                            "transcript",
+                            gst::List::from_values([
+                                "cc1".to_string().to_send_value(),
+                                "708_1".to_string().to_send_value(),
+                            ]),
+                        )
+                        .build(),
+                });
+
+        for (key, value) in translation_languages.iter() {
+            let (language_code, caption_streams) =
+                parse_language_pair(state.mux_method, key, value)?;
+
+            old_languages.remove(&language_code);
+
+            if let Some(channel) = pad_state.caption_channels.get(&language_code) {
+                if channel.caption_streams != caption_streams {
+                    updates.insert(language_code, CaptionChannelUpdate::Upsert(caption_streams));
+                }
+            } else {
+                updates.insert(language_code, CaptionChannelUpdate::Upsert(caption_streams));
+            }
+        }
+
+        for language_code in old_languages.drain() {
+            updates.insert(language_code, CaptionChannelUpdate::Remove);
+        }
+
+        let mut channels_to_remove = vec![];
+        let mut channels_to_add = vec![];
+
+        for (language_code, update) in updates {
+            match update {
+                CaptionChannelUpdate::Remove => {
+                    let transcription_channel =
+                        pad_state.caption_channels.remove(&language_code).unwrap();
+
+                    channels_to_remove.push(transcription_channel);
+
+                    gst::debug!(
+                        CAT,
+                        imp = self,
+                        "caption channel {language_code} will be removed"
+                    );
+                }
+                CaptionChannelUpdate::Upsert(caption_streams) => {
+                    if let Some(transcription_channel) =
+                        pad_state.caption_channels.remove(&language_code)
+                    {
+                        channels_to_remove.push(transcription_channel);
+
+                        gst::debug!(
+                            CAT,
+                            imp = self,
+                            "caption channel {language_code} will be removed"
+                        );
+                    }
+
+                    let transcription_channel = self.construct_transcription_channel(
+                        &language_code,
+                        state.mux_method,
+                        caption_streams,
+                    )?;
+                    channels_to_add.push(transcription_channel.clone());
+                    pad_state
+                        .caption_channels
+                        .insert(language_code.clone(), transcription_channel);
+
+                    gst::debug!(
+                        CAT,
+                        imp = self,
+                        "caption channel {language_code} will be added"
+                    );
+                }
+            }
+        }
+
+        Ok((channels_to_remove, channels_to_add))
+    }
+
+    fn prepare_custom_output_channel_updates(
+        &self,
+        settings: &Settings,
+        languages: &Option<gst::Structure>,
+        channels_map: &mut HashMap<String, CustomOutputChannel>,
+        channel_type_logname: &str,
+    ) -> Result<(Vec<CustomOutputChannel>, Vec<CustomOutputChannel>), Error> {
+        let mut updates = HashMap::new();
+        let mut old_languages: HashSet<String> = channels_map.keys().cloned().collect();
+
+        if let Some(ref map) = languages {
+            for (key, value) in map.iter() {
+                let language_code = key.to_string();
+
+                old_languages.remove(&language_code);
+
+                let bin_description = value.get::<String>()?;
+                if let Some(channel) = channels_map.get(&language_code) {
+                    if channel.bin_description != bin_description {
+                        updates.insert(language_code, CustomChannelUpdate::Upsert(bin_description));
+                    }
+                } else {
+                    updates.insert(language_code, CustomChannelUpdate::Upsert(bin_description));
+                }
+            }
+        }
+
+        for language_code in old_languages.drain() {
+            updates.insert(language_code, CustomChannelUpdate::Remove);
+        }
+
+        let mut channels_to_remove = vec![];
+        let mut channels_to_add = vec![];
+
+        for (language_code, update) in updates {
+            match update {
+                CustomChannelUpdate::Remove => {
+                    let synthesis_channel = channels_map.remove(&language_code).unwrap();
+
+                    channels_to_remove.push(synthesis_channel);
+
+                    gst::debug!(
+                        CAT,
+                        imp = self,
+                        "{channel_type_logname} channel {language_code} will be removed"
+                    );
+                }
+                CustomChannelUpdate::Upsert(bin_description) => {
+                    if let Some(synthesis_channel) = channels_map.remove(&language_code) {
+                        channels_to_remove.push(synthesis_channel);
+
+                        gst::debug!(
+                            CAT,
+                            imp = self,
+                            "{channel_type_logname} channel {language_code} will be removed"
+                        );
+                    }
+
+                    let synthesis_channel = self.construct_synthesis_channel(
+                        &language_code,
+                        settings.accumulate_time,
+                        &bin_description,
+                    )?;
+                    channels_to_add.push(synthesis_channel.clone());
+                    channels_map.insert(language_code.clone(), synthesis_channel);
+
+                    gst::debug!(
+                        CAT,
+                        imp = self,
+                        "{channel_type_logname} channel {language_code} will be added"
+                    );
+                }
+            }
+        }
+
+        Ok((channels_to_remove, channels_to_add))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_language_updates(
+        &self,
+        pad_state: &mut TranscriberSinkPadState,
+        pad_settings: &TranscriberSinkPadSettings,
+        mut old_languages: HashSet<String>,
+    ) -> Result<
+        (
+            Vec<(gst::Element, Option<gst::Element>)>,
+            HashMap<String, (gst::Element, Option<gst::Element>)>,
+        ),
+        Error,
+    > {
+        let mut languages_to_add: HashMap<String, (gst::Element, Option<gst::Element>)> =
+            HashMap::new();
+
+        for k in pad_state
+            .caption_channels
+            .keys()
+            .chain(pad_state.synthesis_channels.keys())
+            .chain(pad_state.subtitle_channels.keys())
+        {
+            use std::collections::hash_map::Entry::*;
+            if let Vacant(e) = pad_state.language_tees.entry(k.clone()) {
+                let tee = gst::ElementFactory::make("tee")
+                    .name(format!("tee-{}", k))
+                    .property("allow-not-linked", true)
+                    .build()?;
+
+                if let Some(val) = pad_settings
+                    .language_filters
+                    .as_ref()
+                    .and_then(|f| f.value(k).ok())
+                {
+                    let filter = if val.is::<String>() {
+                        let bin_description = val.get::<String>().unwrap();
+                        gst::parse::bin_from_description_full(
+                            &bin_description,
+                            true,
+                            None,
+                            gst::ParseFlags::NO_SINGLE_ELEMENT_BINS,
+                        )?
+                    } else if val.is::<gst::Element>() {
+                        val.get::<gst::Element>().unwrap()
+                    } else {
+                        return Err(anyhow!(
+                            "Value for language filter map must be string or element"
+                        ));
+                    };
+
+                    languages_to_add.insert(k.clone(), (tee.clone(), Some(filter.clone())));
+                    pad_state.language_filters.insert(k.clone(), filter);
+
+                    gst::debug!(CAT, imp = self, "language {k} will be added");
+                } else {
+                    languages_to_add.insert(k.clone(), (tee.clone(), None));
+
+                    gst::debug!(CAT, imp = self, "language {k} will be added");
+                }
+
+                e.insert(tee);
+            };
+
+            old_languages.remove(k);
+        }
+
+        let mut languages_to_remove: Vec<(gst::Element, Option<gst::Element>)> = vec![];
+
+        for language in old_languages.drain() {
+            if let Some(tee) = pad_state.language_tees.remove(&language) {
+                let filter = pad_state.language_filters.remove(&language);
+                languages_to_remove.push((tee, filter));
+
+                gst::debug!(CAT, imp = self, "language {language} will be removed");
+            }
+        }
+
+        Ok((languages_to_remove, languages_to_add))
+    }
+
+    fn remove_caption_channels(
+        &self,
+        pad_transcription_bin: &gst::Bin,
+        ccmux: &gst::Element,
+        mut channels_to_remove: Vec<CaptionChannel>,
+    ) -> Result<(), Error> {
+        for channel in channels_to_remove.drain(..) {
+            self.tear_down_caption_channel(channel, pad_transcription_bin, ccmux)?;
+        }
+
+        Ok(())
+    }
+
+    fn remove_custom_output_channels(
+        &self,
+        pad_transcription_bin: &gst::Bin,
+        transcription_bin: &gst::Bin,
+        internal_bin: &gst::Bin,
+        serial: Option<u32>,
+        mut channels_to_remove: Vec<CustomOutputChannel>,
+    ) -> Result<(), Error> {
+        for channel in channels_to_remove.drain(..) {
+            self.tear_down_custom_output_channel(
+                channel,
+                pad_transcription_bin,
+                transcription_bin,
+                internal_bin,
+                serial,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn remove_languages(
+        &self,
+        pad_transcription_bin: &gst::Bin,
+        mut languages_to_remove: Vec<(gst::Element, Option<gst::Element>)>,
+    ) {
+        for (tee, filter) in languages_to_remove.drain(..) {
+            let sinkpad = if let Some(ref filter) = filter {
+                filter.static_pad("sink").unwrap()
+            } else {
+                tee.static_pad("sink").unwrap()
+            };
+
+            if let Some(srcpad) = sinkpad.peer() {
+                let _ = srcpad.unlink(&sinkpad);
+
+                if srcpad.name() != "src" {
+                    srcpad
+                        .parent()
+                        .unwrap()
+                        .downcast::<gst::Element>()
+                        .unwrap()
+                        .release_request_pad(&srcpad);
+                }
+            }
+
+            let _ = pad_transcription_bin.remove(&tee);
+            let _ = tee.set_state(gst::State::Null);
+            if let Some(filter) = filter {
+                let _ = pad_transcription_bin.remove(&filter);
+                let _ = filter.set_state(gst::State::Null);
+            }
+        }
+    }
+
+    fn add_languages(
+        &self,
+        transcriber: &gst::Element,
+        pad_transcription_bin: &gst::Bin,
+        mut languages_to_add: HashMap<String, (gst::Element, Option<gst::Element>)>,
+    ) -> Result<(), Error> {
+        for (language, (tee, filter)) in languages_to_add.drain() {
+            let transcriber_srcpad = match language.as_str() {
+                "transcript" => transcriber
+                    .static_pad("src")
+                    .ok_or(anyhow!("Failed to retrieve transcription source pad"))?,
+                language => {
+                    let pad = transcriber
+                        .request_pad_simple("translate_src_%u")
+                        .ok_or(anyhow!("Failed to request translation source pad"))?;
+                    pad.set_property("language-code", language);
+                    pad
+                }
+            };
+
+            pad_transcription_bin.add(&tee)?;
+            tee.sync_state_with_parent()?;
+
+            if let Some(filter) = filter {
+                pad_transcription_bin.add(&filter)?;
+                filter.link(&tee)?;
+                filter.sync_state_with_parent()?;
+                transcriber_srcpad.link(&filter.static_pad("sink").unwrap())?;
+            } else {
+                transcriber_srcpad.link(&tee.static_pad("sink").unwrap())?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn add_caption_channels(
+        &self,
+        pad_transcription_bin: &gst::Bin,
+        ccmux: &gst::Element,
+        language_tees: &HashMap<String, gst::Element>,
+        passthrough: bool,
+        mut channels_to_add: Vec<CaptionChannel>,
+    ) -> Result<(), Error> {
+        for channel in channels_to_add.drain(..) {
+            pad_transcription_bin.add(&channel.bin)?;
+
+            let srcpad =
+                gst::GhostPad::builder_with_target(&channel.bin.static_pad("src").unwrap())
+                    .unwrap()
+                    .name(format!("src_{}", channel.language))
+                    .build();
+
+            pad_transcription_bin.add_pad(&srcpad)?;
+
+            if !passthrough {
+                let sinkpad = ccmux
+                    .static_pad(&channel.ccmux_pad_name)
+                    .unwrap_or_else(|| ccmux.request_pad_simple(&channel.ccmux_pad_name).unwrap());
+
+                srcpad.link(&sinkpad)?;
+            }
+
+            channel.bin.sync_state_with_parent()?;
+
+            let tee = language_tees.get(&channel.language).unwrap();
+
+            let tee_srcpad = tee.request_pad_simple("src_%u").unwrap();
+
+            gst::debug!(CAT, obj = tee_srcpad, "Linking language tee to channel");
+
+            tee_srcpad.link(&channel.bin.static_pad("sink").unwrap())?;
+        }
+
+        Ok(())
+    }
+
+    fn expose_custom_output_pads(
+        &self,
+        pad_transcription_bin: &gst::Bin,
+        transcription_bin: &gst::Bin,
+        internal_bin: &gst::Bin,
+        serial: Option<u32>,
+        channel: &CustomOutputChannel,
+    ) -> Result<(), Error> {
+        let mut pad_name = format!("src_{}_{}", channel.suffix, channel.language);
+        let srcpad = gst::GhostPad::builder_with_target(&channel.bin.static_pad("src").unwrap())
+            .unwrap()
+            .name(&pad_name)
+            .build();
+
+        pad_transcription_bin.add_pad(&srcpad)?;
+
+        if let Some(serial) = serial {
+            pad_name = format!("{}_{}", pad_name, serial);
+        }
+
+        let srcpad = gst::GhostPad::builder_with_target(&srcpad)
+            .unwrap()
+            .name(pad_name.clone())
+            .build();
+        transcription_bin.add_pad(&srcpad)?;
+
+        let srcpad = gst::GhostPad::with_target(&srcpad).unwrap();
+        internal_bin.add_pad(&srcpad)?;
+
+        let srcpad = gst::GhostPad::with_target(&srcpad).unwrap();
+        self.obj().add_pad(&srcpad)?;
+
+        Ok(())
+    }
+
+    fn add_custom_output_channels(
+        &self,
+        pad_transcription_bin: &gst::Bin,
+        transcription_bin: &gst::Bin,
+        internal_bin: &gst::Bin,
+        serial: Option<u32>,
+        language_tees: &HashMap<String, gst::Element>,
+        mut channels_to_add: Vec<CustomOutputChannel>,
+    ) -> Result<(), Error> {
+        for channel in channels_to_add.drain(..) {
+            pad_transcription_bin.add(&channel.bin)?;
+
+            self.expose_custom_output_pads(
+                pad_transcription_bin,
+                transcription_bin,
+                internal_bin,
+                serial,
+                &channel,
+            )?;
+
+            channel.bin.sync_state_with_parent()?;
+
+            let tee = language_tees.get(&channel.language).unwrap();
+
+            let tee_srcpad = tee.request_pad_simple("src_%u").unwrap();
+
+            gst::debug!(CAT, obj = tee_srcpad, "Linking language tee to channel");
+
+            tee_srcpad.link(&channel.bin.static_pad("sink").unwrap())?;
+        }
+
+        Ok(())
+    }
+
+    fn reconfigure_transcription_bin_dynamic(&self, pad: &TranscriberSinkPad) -> Result<(), Error> {
+        let mut s = self.state.lock().unwrap();
+        let settings = self.settings.lock().unwrap();
+
+        gst::info!(CAT, imp = self, "Reconfiguring transcription bin");
+
+        if let Some(ref mut state) = s.as_mut() {
+            let mut ps = pad.state.lock().unwrap();
+            let pad_state = ps.as_mut().unwrap();
+            let pad_settings = pad.settings.lock().unwrap();
+
+            let old_languages: HashSet<String> = pad_state
+                .caption_channels
+                .keys()
+                .chain(pad_state.synthesis_channels.keys())
+                .chain(pad_state.subtitle_channels.keys())
+                .cloned()
+                .collect();
+
+            gst::debug!(CAT, imp = self, "old languages: {old_languages:?}");
+
+            let (caption_channels_to_remove, caption_channels_to_add) =
+                self.prepare_caption_channel_updates(state, pad_state, &pad_settings)?;
+
+            let (synthesis_channels_to_remove, synthesis_channels_to_add) = self
+                .prepare_custom_output_channel_updates(
+                    &settings,
+                    &pad_settings.synthesis_languages,
+                    &mut pad_state.synthesis_channels,
+                    "synthesis",
+                )?;
+
+            let (subtitle_channels_to_remove, subtitle_channels_to_add) = self
+                .prepare_custom_output_channel_updates(
+                    &settings,
+                    &pad_settings.subtitle_languages,
+                    &mut pad_state.subtitle_channels,
+                    "subtitle",
+                )?;
+
+            let (languages_to_remove, languages_to_add) =
+                self.prepare_language_updates(pad_state, &pad_settings, old_languages)?;
+
+            let ccmux = state.ccmux.clone();
+            let pad_transcription_bin = pad_state.transcription_bin.clone();
+            let transcriber = pad_state.transcriber.clone().unwrap();
+            let language_tees = pad_state.language_tees.clone();
+            let passthrough = pad_settings.passthrough;
+            let serial = pad_state.serial;
+            let transcription_bin = state.transcription_bin.clone();
+            let internal_bin = state.internal_bin.clone();
+
+            drop(s);
+            drop(settings);
+            drop(pad_settings);
+            drop(ps);
+
+            gst::debug!(
+                CAT,
+                imp = self,
+                "update prepared, releasing locks and applying"
+            );
+
+            self.remove_caption_channels(
+                &pad_transcription_bin,
+                &ccmux,
+                caption_channels_to_remove,
+            )?;
+
+            self.remove_custom_output_channels(
+                &pad_transcription_bin,
+                &transcription_bin,
+                &internal_bin,
+                serial,
+                [synthesis_channels_to_remove, subtitle_channels_to_remove].concat(),
+            )?;
+
+            self.remove_languages(&pad_transcription_bin, languages_to_remove);
+
+            self.add_languages(&transcriber, &pad_transcription_bin, languages_to_add)?;
+
+            self.add_caption_channels(
+                &pad_transcription_bin,
+                &ccmux,
+                &language_tees,
+                passthrough,
+                caption_channels_to_add,
+            )?;
+
+            self.add_custom_output_channels(
+                &pad_transcription_bin,
+                &transcription_bin,
+                &internal_bin,
+                serial,
+                &language_tees,
+                [synthesis_channels_to_add, subtitle_channels_to_add].concat(),
+            )?;
         }
 
         Ok(())
@@ -1458,21 +2235,46 @@ impl TranscriberBin {
         ret
     }
 
+    fn subtitle_latency(&self, state: &State) -> gst::ClockTime {
+        let mut ret = gst::ClockTime::ZERO;
+
+        for pad in state.audio_sink_pads.values() {
+            let ps = pad.imp().state.lock().unwrap();
+
+            if let Ok(pad_state) = ps.as_ref() {
+                for channel in pad_state.subtitle_channels.values() {
+                    if channel.latency > ret {
+                        ret = channel.latency;
+                    }
+                }
+            }
+        }
+
+        ret
+    }
+
     fn our_latency(&self, state: &State, settings: &Settings) -> gst::ClockTime {
-        self.synthesis_latency(state)
-            + settings.latency
-            + settings.accumulate_time
-            + CEAX08MUX_LATENCY
-            + settings.translate_latency
-            + CCCOMBINER_LATENCY
-            + state
-                .framerate
-                .map(|f| {
-                    2 * gst::ClockTime::SECOND
-                        .mul_div_floor(f.denom() as u64, f.numer() as u64)
-                        .unwrap()
-                })
-                .unwrap_or(gst::ClockTime::from_seconds(0))
+        [
+            settings.latency + self.subtitle_latency(state),
+            settings.latency + settings.accumulate_time + self.synthesis_latency(state),
+            settings.latency
+                + settings.accumulate_time
+                + CEAX08MUX_LATENCY
+                + settings.translate_latency
+                + CCCOMBINER_LATENCY
+                + state
+                    .framerate
+                    .map(|f| {
+                        2 * gst::ClockTime::SECOND
+                            .mul_div_floor(f.denom() as u64, f.numer() as u64)
+                            .unwrap()
+                    })
+                    .unwrap_or(gst::ClockTime::from_seconds(0)),
+        ]
+        .iter()
+        .max()
+        .unwrap()
+        .to_owned()
     }
 
     #[allow(clippy::single_match)]
@@ -2018,6 +2820,38 @@ impl ElementImpl for TranscriberBin {
             )
             .unwrap();
 
+            let src_caps = gst::Caps::builder("text/x-raw").build();
+            let subtitle_src_pad_template = gst::PadTemplate::new(
+                "src_subtitle_%s",
+                gst::PadDirection::Src,
+                gst::PadPresence::Sometimes,
+                &src_caps,
+            )
+            .unwrap();
+            let secondary_subtitle_src_pad_template = gst::PadTemplate::new(
+                "src_subtitle_%s_%u",
+                gst::PadDirection::Src,
+                gst::PadPresence::Sometimes,
+                &src_caps,
+            )
+            .unwrap();
+
+            let src_caps = gst::Caps::builder("audio/x-raw").build();
+            let synthesis_src_pad_template = gst::PadTemplate::new(
+                "src_synthesis_%s",
+                gst::PadDirection::Src,
+                gst::PadPresence::Sometimes,
+                &src_caps,
+            )
+            .unwrap();
+            let secondary_synthesis_src_pad_template = gst::PadTemplate::new(
+                "src_synthesis_%s_%u",
+                gst::PadDirection::Src,
+                gst::PadPresence::Sometimes,
+                &src_caps,
+            )
+            .unwrap();
+
             vec![
                 video_src_pad_template,
                 video_sink_pad_template,
@@ -2029,6 +2863,10 @@ impl ElementImpl for TranscriberBin {
                 unsynced_translate_src_pad_template,
                 unsynced_secondary_src_pad_template,
                 unsynced_secondary_translate_src_pad_template,
+                subtitle_src_pad_template,
+                secondary_subtitle_src_pad_template,
+                synthesis_src_pad_template,
+                secondary_synthesis_src_pad_template,
             ]
         });
 
@@ -2061,7 +2899,7 @@ impl ElementImpl for TranscriberBin {
         let _ = pad_state.transcription_bin.set_state(gst::State::Null);
 
         if let Some(ref mut state) = s.as_mut() {
-            for channel in pad_state.transcription_channels.values() {
+            for channel in pad_state.caption_channels.values() {
                 if let Some(srcpad) = pad_state
                     .transcription_bin
                     .static_pad(&format!("src_{}", channel.language))
@@ -2307,6 +3145,7 @@ impl BinImpl for TranscriberBin {
 struct TranscriberSinkPadSettings {
     translation_languages: Option<gst::Structure>,
     synthesis_languages: Option<gst::Structure>,
+    subtitle_languages: Option<gst::Structure>,
     language_filters: Option<gst::Structure>,
     language_code: String,
     mode: Cea608Mode,
@@ -2318,6 +3157,7 @@ impl Default for TranscriberSinkPadSettings {
         Self {
             translation_languages: None,
             synthesis_languages: None,
+            subtitle_languages: None,
             language_filters: None,
             language_code: String::from(DEFAULT_INPUT_LANG_CODE),
             mode: DEFAULT_MODE,
@@ -2335,13 +3175,29 @@ struct TranscriberSinkPadState {
     transcriber_resample: gst::Element,
     transcriber: Option<gst::Element>,
     queue_passthrough: gst::Element,
-    transcription_channels: HashMap<String, TranscriptionChannel>,
-    synthesis_channels: HashMap<String, SynthesisChannel>,
+    caption_channels: HashMap<String, CaptionChannel>,
+    synthesis_channels: HashMap<String, CustomOutputChannel>,
+    subtitle_channels: HashMap<String, CustomOutputChannel>,
     srcpad_name: Option<String>,
+    passthrough_state: PassthroughState,
     target_passthrough_state: TargetPassthroughState,
     serial: Option<u32>,
     language_tees: HashMap<String, gst::Element>,
     language_filters: HashMap<String, gst::Element>,
+}
+
+impl TranscriberSinkPad {
+    fn uses_translation_bin(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        let state = s.as_ref().unwrap();
+
+        state
+            .transcriber
+            .as_ref()
+            .and_then(|t| t.factory())
+            .map(|f| f.name() == "translationbin")
+            .unwrap_or(false)
+    }
 }
 
 impl TranscriberSinkPadState {
@@ -2367,9 +3223,11 @@ impl TranscriberSinkPadState {
                 .build()
                 .ok(),
             queue_passthrough: gst::ElementFactory::make("queue").build()?,
-            transcription_channels: HashMap::new(),
+            caption_channels: HashMap::new(),
             synthesis_channels: HashMap::new(),
+            subtitle_channels: HashMap::new(),
             srcpad_name: None,
+            passthrough_state: PassthroughState::Disabled,
             target_passthrough_state: TargetPassthroughState::None,
             serial: None,
             language_tees: HashMap::new(),
@@ -2482,6 +3340,23 @@ impl TranscriberSinkPadState {
             state.internal_bin.add_pad(&srcpad)?;
 
             let srcpad = gst::GhostPad::with_target(&srcpad).unwrap();
+
+            srcpad.set_active(true).unwrap();
+
+            unsynced_pad.sticky_events_foreach(|event| {
+                if event.type_() == gst::EventType::Tag
+                    || event.type_() == gst::EventType::StreamStart
+                {
+                    gst::debug!(
+                        CAT,
+                        obj = srcpad,
+                        "Storing {event:?} on unsynced source pad"
+                    );
+                    let _ = srcpad.store_sticky_event(event);
+                }
+                std::ops::ControlFlow::Continue(gst::EventForeachAction::Keep)
+            });
+
             topbin.add_pad(&srcpad)?;
         }
 
@@ -2490,7 +3365,7 @@ impl TranscriberSinkPadState {
 
     fn link_transcription_channel(
         &self,
-        channel: &TranscriptionChannel,
+        channel: &CaptionChannel,
         state: &State,
         passthrough: bool,
     ) -> Result<(), Error> {
@@ -2508,39 +3383,6 @@ impl TranscriberSinkPadState {
                 .ok_or(anyhow!("Failed to request ccmux sink pad"))?;
             srcpad.link(&ccmux_pad)?;
         }
-
-        Ok(())
-    }
-
-    fn expose_synthesis_pads(
-        &self,
-        topbin: &super::TranscriberBin,
-        state: &State,
-        channel: &SynthesisChannel,
-    ) -> Result<(), Error> {
-        let mut pad_name = format!("src_synthesis_{}", channel.language);
-        let srcpad = gst::GhostPad::builder_with_target(&channel.bin.static_pad("src").unwrap())
-            .unwrap()
-            .name(&pad_name)
-            .build();
-
-        self.transcription_bin.add_pad(&srcpad)?;
-
-        if let Some(serial) = self.serial {
-            pad_name = format!("{}_{}", pad_name, serial);
-        }
-
-        let srcpad = gst::GhostPad::builder_with_target(&srcpad)
-            .unwrap()
-            .name(pad_name.clone())
-            .build();
-        state.transcription_bin.add_pad(&srcpad)?;
-
-        let srcpad = gst::GhostPad::with_target(&srcpad).unwrap();
-        state.internal_bin.add_pad(&srcpad)?;
-
-        let srcpad = gst::GhostPad::with_target(&srcpad).unwrap();
-        topbin.add_pad(&srcpad)?;
 
         Ok(())
     }
@@ -2599,6 +3441,11 @@ impl ObjectImpl for TranscriberSinkPad {
                 glib::ParamSpecBoxed::builder::<gst::Structure>("synthesis-languages")
                     .nick("Synthesis languages")
                     .blurb("A map of language codes to bin descriptions, e.g. synthesis-languages=\"languages, fr=awspolly\" will use the awspolly element to synthesize speech from French translations")
+                    .mutable_playing()
+                    .build(),
+                glib::ParamSpecBoxed::builder::<gst::Structure>("subtitle-languages")
+                    .nick("Subtitle languages")
+                    .blurb("A map of language codes to bin descriptions, e.g. subtitle-languages=\"languages, fr=textwrap lines=2 accumulate-time=5000000000\" will use the textwrap element before outputting the subtitles")
                     .mutable_playing()
                     .build(),
                 gst::ParamSpecArray::builder("transcription-mix-matrix")
@@ -2679,7 +3526,19 @@ impl ObjectImpl for TranscriberSinkPad {
                 drop(settings);
 
                 if let Some(this) = self.obj().parent().and_downcast::<super::TranscriberBin>() {
-                    this.imp().update_languages(&self.obj(), false);
+                    if self.uses_translation_bin() {
+                        if let Err(e) = this.imp().reconfigure_transcription_bin_dynamic(self) {
+                            gst::error!(CAT, "Couldn't reconfigure caption channels: {e}");
+                            gst::element_imp_error!(
+                                this.imp(),
+                                gst::StreamError::Failed,
+                                ["Couldn't reconfigure caption channels: {}", e]
+                            );
+                            *this.imp().state.lock().unwrap() = None;
+                        }
+                    } else {
+                        this.imp().update_languages(&self.obj(), false)
+                    }
                 }
             }
             "synthesis-languages" => {
@@ -2697,7 +3556,49 @@ impl ObjectImpl for TranscriberSinkPad {
                 drop(settings);
 
                 if let Some(this) = self.obj().parent().and_downcast::<super::TranscriberBin>() {
-                    this.imp().update_languages(&self.obj(), false);
+                    if self.uses_translation_bin() {
+                        if let Err(e) = this.imp().reconfigure_transcription_bin_dynamic(self) {
+                            gst::error!(CAT, "Couldn't reconfigure synthesis channels: {e}");
+                            gst::element_imp_error!(
+                                this.imp(),
+                                gst::StreamError::Failed,
+                                ["Couldn't reconfigure synthesis channels: {}", e]
+                            );
+                            *this.imp().state.lock().unwrap() = None;
+                        }
+                    } else {
+                        this.imp().update_languages(&self.obj(), false)
+                    }
+                }
+            }
+            "subtitle-languages" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.subtitle_languages = value
+                    .get::<Option<gst::Structure>>()
+                    .expect("type checked upstream");
+                gst::debug!(
+                    CAT,
+                    imp = self,
+                    "Updated subtitle-languages {:?}",
+                    settings.subtitle_languages
+                );
+
+                drop(settings);
+
+                if let Some(this) = self.obj().parent().and_downcast::<super::TranscriberBin>() {
+                    if self.uses_translation_bin() {
+                        if let Err(e) = this.imp().reconfigure_transcription_bin_dynamic(self) {
+                            gst::error!(CAT, "Couldn't reconfigure subtitle channels: {e}");
+                            gst::element_imp_error!(
+                                this.imp(),
+                                gst::StreamError::Failed,
+                                ["Couldn't reconfigure subtitle channels: {}", e]
+                            );
+                            *this.imp().state.lock().unwrap() = None;
+                        }
+                    } else {
+                        this.imp().update_languages(&self.obj(), false)
+                    }
                 }
             }
             "language-filters" => {
@@ -2831,6 +3732,10 @@ impl ObjectImpl for TranscriberSinkPad {
             "synthesis-languages" => {
                 let settings = self.settings.lock().unwrap();
                 settings.synthesis_languages.to_value()
+            }
+            "subtitle-languages" => {
+                let settings = self.settings.lock().unwrap();
+                settings.subtitle_languages.to_value()
             }
             "language-filters" => {
                 let settings = self.settings.lock().unwrap();

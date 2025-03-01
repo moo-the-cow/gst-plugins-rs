@@ -790,6 +790,15 @@ impl RtpBasePay2 {
     pub(super) fn finish_pending_packets(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
         let mut state = self.state.borrow_mut();
 
+        if state.segment.is_none() {
+            if !state.pending_buffers.is_empty() {
+                // The queued buffers must be based on the caps only. They can be forwarded at a later
+                // time, if there is one.
+                gst::debug!(CAT, imp = self, "Can't finish buffers yet without segment");
+            }
+            return Ok(gst::FlowSuccess::Ok);
+        }
+
         // As long as there are packets that can be finished, take all with the same PTS and put
         // them into a buffer list.
         while state
@@ -1081,7 +1090,7 @@ impl RtpBasePay2 {
         let ssrc_collision = self.ssrc_collision.lock().unwrap().take();
         if state.stream.is_none() {
             use rand::prelude::*;
-            let mut rng = rand::thread_rng();
+            let mut rng = rand::rng();
             let settings = self.settings.lock().unwrap();
 
             let pt = if settings.pt_set {
@@ -1092,11 +1101,13 @@ impl RtpBasePay2 {
             let ssrc = ssrc_collision
                 .or(settings.ssrc)
                 .or(caps_ssrc)
-                .unwrap_or_else(|| rng.gen::<u32>());
+                .unwrap_or_else(|| rng.random::<u32>());
             let timestamp_offset = settings
                 .timestamp_offset
-                .unwrap_or_else(|| rng.gen::<u32>());
-            let seqnum_offset = settings.seqnum_offset.unwrap_or_else(|| rng.gen::<u16>());
+                .unwrap_or_else(|| rng.random::<u32>());
+            let seqnum_offset = settings
+                .seqnum_offset
+                .unwrap_or_else(|| rng.random::<u16>());
             let stream = Stream {
                 pt,
                 ssrc,
@@ -1327,10 +1338,10 @@ impl RtpBasePay2 {
             suggested_ssrc
         } else {
             use rand::prelude::*;
-            let mut rng = rand::thread_rng();
+            let mut rng = rand::rng();
 
             loop {
-                let new_ssrc = rng.gen::<u32>();
+                let new_ssrc = rng.random::<u32>();
                 if new_ssrc != stats.ssrc {
                     break new_ssrc;
                 }
@@ -1568,6 +1579,11 @@ impl RtpBasePay2 {
                 ]
             );
             return Err(gst::FlowError::NotNegotiated);
+        }
+
+        if state.segment.is_none() {
+            gst::error!(CAT, imp = self, "Received buffers without segment");
+            return Err(gst::FlowError::Error);
         }
 
         if buffer.flags().contains(gst::BufferFlags::HEADER)

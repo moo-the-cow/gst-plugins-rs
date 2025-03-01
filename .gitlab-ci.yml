@@ -145,6 +145,8 @@ meson shared:
   variables:
     CI_ARTIFACTS_URL: "${CI_PROJECT_URL}/-/jobs/${CI_JOB_ID}/artifacts/raw/"
   script:
+    # Remove cmake because the meson cmake dependency resolver is broken
+    - apt purge cmake -y
     - meson build --default-library=shared --prefix=$(pwd)/install --fatal-meson-warnings
     - ninja -C build install
     - ./ci/check-installed.py install
@@ -161,6 +163,8 @@ meson static:
   extends: .meson
   needs: [ "trigger" ]
   script:
+    # Remove cmake because the meson cmake dependency resolver is broken
+    - apt purge cmake -y
     - meson build --default-library=static --prefix=$(pwd)/install -Dsodium-source=built-in
     - ninja -C build install
     - ./ci/generate-static-test.py test-static-link-all
@@ -374,7 +378,8 @@ outdated:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
   script:
     - cargo update --color=always
-    - cargo outdated --color=always --root-deps-only --exit-code 1 -v
+    # etherparse 0.17 requires Rust 1.81 or newer
+    - cargo outdated --color=always --root-deps-only --ignore etherparse --exit-code 1 -v
 
 coverage:
   allow_failure: true

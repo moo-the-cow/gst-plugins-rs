@@ -20,6 +20,9 @@ Ines = "Ines"
 ue = "ue"
 Ue = "Ue"
 
+# net/hlsmultivariantsink
+cros = "cros"
+
 [files]
 extend-exclude = [
     "*.mcc",

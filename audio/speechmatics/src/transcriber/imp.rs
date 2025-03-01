@@ -29,6 +29,8 @@ use atomic_refcell::AtomicRefCell;
 
 use std::sync::LazyLock;
 
+use super::SpeechmaticsTranscriberDiarization;
+
 #[derive(serde::Deserialize, Debug)]
 #[allow(dead_code)]
 struct TranscriptMetadata {
@@ -52,6 +54,8 @@ struct TranscriptAlternative {
     language: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    speaker: Option<String>,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -114,11 +118,35 @@ struct Vocable {
 }
 
 #[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Diarization {
+    None,
+    Speaker,
+}
+
+impl From<SpeechmaticsTranscriberDiarization> for Diarization {
+    fn from(val: SpeechmaticsTranscriberDiarization) -> Self {
+        use SpeechmaticsTranscriberDiarization::*;
+        match val {
+            None => Diarization::None,
+            Speaker => Diarization::Speaker,
+        }
+    }
+}
+
+#[derive(serde::Serialize, Debug)]
+struct SpeakerDiarizationConfig {
+    max_speakers: u32,
+}
+
+#[derive(serde::Serialize, Debug)]
 struct TranscriptionConfig {
     language: String,
     enable_partials: bool,
     max_delay: f32,
     additional_vocab: Vec<Vocable>,
+    diarization: Diarization,
+    speaker_diarization_config: SpeakerDiarizationConfig,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -158,32 +186,42 @@ static RUNTIME: LazyLock<runtime::Runtime> = LazyLock::new(|| {
 });
 
 const DEFAULT_LATENCY_MS: u32 = 8000;
+const DEFAULT_MAX_DELAY_MS: u32 = 0;
 const DEFAULT_LATENESS_MS: u32 = 0;
 const DEFAULT_JOIN_PUNCTUATION: bool = true;
 const DEFAULT_ENABLE_LATE_PUNCTUATION_HACK: bool = true;
+const DEFAULT_DIARIZATION: SpeechmaticsTranscriberDiarization =
+    SpeechmaticsTranscriberDiarization::None;
+const DEFAULT_MAX_SPEAKERS: u32 = 50;
 const GRANULARITY_MS: u32 = 100;
 
 #[derive(Debug, Clone)]
 struct Settings {
     latency_ms: u32,
+    max_delay_ms: u32,
     lateness_ms: u32,
     language_code: Option<String>,
     url: Option<String>,
     api_key: Option<String>,
     join_punctuation: bool,
     enable_late_punctuation_hack: bool,
+    diarization: SpeechmaticsTranscriberDiarization,
+    max_speakers: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             latency_ms: DEFAULT_LATENCY_MS,
+            max_delay_ms: DEFAULT_MAX_DELAY_MS,
             lateness_ms: DEFAULT_LATENESS_MS,
             language_code: Some("en".to_string()),
             url: Some("ws://0.0.0.0:9000".to_string()),
             api_key: None,
             join_punctuation: DEFAULT_JOIN_PUNCTUATION,
             enable_late_punctuation_hack: DEFAULT_ENABLE_LATE_PUNCTUATION_HACK,
+            diarization: DEFAULT_DIARIZATION,
+            max_speakers: DEFAULT_MAX_SPEAKERS,
         }
     }
 }
@@ -193,6 +231,7 @@ struct ItemAccumulator {
     text: String,
     start_time: gst::ClockTime,
     end_time: gst::ClockTime,
+    speaker: Option<String>,
 }
 
 impl From<ItemAccumulator> for gst::Buffer {
@@ -287,6 +326,8 @@ impl TranscriberSrcPad {
         let (latency, now, mut last_position, send_eos, seqnum) = {
             let mut state = self.state.lock().unwrap();
 
+            let current_speaker = state.current_speaker.clone();
+
             if let Some(ref mut accumulator_inner) = state.accumulator {
                 if now.saturating_sub(accumulator_inner.start_time + start_time) + granularity
                     > latency
@@ -300,19 +341,23 @@ impl TranscriberSrcPad {
                         accumulator_inner.start_time,
                         accumulator_inner.end_time
                     );
+
+                    if current_speaker != accumulator_inner.speaker {
+                        let new_speaker = accumulator_inner.speaker.clone();
+                        state.push_speaker(new_speaker);
+                    }
+
                     let buf = state.accumulator.take().unwrap().into();
                     state.push_buffer(buf);
                 }
             }
 
             let send_eos =
-                state.send_eos && state.buffers.is_empty() && state.accumulator.is_none();
+                state.send_eos && state.output_items.is_empty() && state.accumulator.is_none();
 
-            while let Some(buf) = state.buffers.front() {
-                if now.saturating_sub(buf.pts().unwrap() + start_time) + granularity > latency {
-                    /* Safe unwrap, we know we have an item */
-                    let mut buf = state.buffers.pop_front().unwrap();
-                    {
+            while let Some(item) = state.output_items.pop_front() {
+                match item {
+                    TranscriberOutput::Buffer(mut buf) => {
                         let buf_mut = buf.make_mut();
                         let mut pts = buf_mut.pts().unwrap() + start_time;
                         let mut duration = buf_mut.duration().unwrap();
@@ -332,10 +377,9 @@ impl TranscriberSrcPad {
 
                         buf_mut.set_pts(pts);
                         buf_mut.set_duration(duration);
+                        items.push(TranscriberOutput::Buffer(buf));
                     }
-                    items.push(buf);
-                } else {
-                    break;
+                    _ => items.push(item),
                 }
             }
 
@@ -357,33 +401,40 @@ impl TranscriberSrcPad {
                 .push_event(gst::event::Eos::builder().seqnum(seqnum).build());
         }
 
-        for buf in items.drain(..) {
-            let pts = buf.pts().unwrap();
+        for item in items.drain(..) {
+            match item {
+                TranscriberOutput::Buffer(buf) => {
+                    let pts = buf.pts().unwrap();
 
-            if let Some(last_position) = last_position {
-                if pts > last_position {
-                    let gap_event = gst::event::Gap::builder(last_position)
-                        .duration(pts - last_position)
-                        .seqnum(seqnum)
-                        .build();
-                    gst::log!(CAT, "Pushing gap:    {} -> {}", last_position, pts);
-                    if !self.obj().push_event(gap_event) {
+                    if let Some(last_position) = last_position {
+                        if pts > last_position {
+                            let gap_event = gst::event::Gap::builder(last_position)
+                                .duration(pts - last_position)
+                                .seqnum(seqnum)
+                                .build();
+                            gst::log!(CAT, "Pushing gap:    {} -> {}", last_position, pts);
+                            if !self.obj().push_event(gap_event) {
+                                return false;
+                            }
+                        }
+                    }
+
+                    let pts_end = if let Some(duration) = buf.duration() {
+                        pts + duration
+                    } else {
+                        pts
+                    };
+                    last_position = Some(pts_end);
+
+                    gst::debug!(CAT, imp = self, "Pushing buffer: {} -> {}", pts, pts_end,);
+
+                    if self.obj().push(buf).is_err() {
                         return false;
                     }
                 }
-            }
-
-            let pts_end = if let Some(duration) = buf.duration() {
-                pts + duration
-            } else {
-                pts
-            };
-            last_position = Some(pts_end);
-
-            gst::debug!(CAT, imp = self, "Pushing buffer: {} -> {}", pts, pts_end,);
-
-            if self.obj().push(buf).is_err() {
-                return false;
+                TranscriberOutput::Event(event) => {
+                    let _ = self.obj().push_event(event);
+                }
             }
         }
 
@@ -484,11 +535,17 @@ impl TranscriberSrcPad {
                         gst::debug!(
                             CAT,
                             imp = self,
-                            "Item is ready: \"{}\", start_time: {}, end_time: {}",
+                            "Item is ready: \"{}\", start_time: {}, end_time: {}, speaker: {:?}",
                             accumulator_inner.text,
                             accumulator_inner.start_time,
-                            accumulator_inner.end_time
+                            accumulator_inner.end_time,
+                            accumulator_inner.speaker
                         );
+
+                        if state.current_speaker != accumulator_inner.speaker {
+                            let new_speaker = accumulator_inner.speaker.clone();
+                            state.push_speaker(new_speaker);
+                        }
 
                         let buffer = state.accumulator.take().unwrap().into();
 
@@ -497,6 +554,7 @@ impl TranscriberSrcPad {
                             text: alternative.content.clone(),
                             start_time,
                             end_time,
+                            speaker: alternative.speaker.clone(),
                         });
                     }
                 } else if join_punctuation {
@@ -504,6 +562,7 @@ impl TranscriberSrcPad {
                         text: alternative.content.clone(),
                         start_time,
                         end_time,
+                        speaker: alternative.speaker.clone(),
                     });
                 } else {
                     let text = alternative.content.clone();
@@ -511,11 +570,16 @@ impl TranscriberSrcPad {
                     gst::debug!(
                         CAT,
                         imp = self,
-                        "Item is ready: \"{}\", start_time: {}, end_time: {}",
+                        "Item is ready: \"{}\", start_time: {}, end_time: {}, speaker: {:?}",
                         text,
                         start_time,
-                        end_time
+                        end_time,
+                        alternative.speaker,
                     );
+
+                    if state.current_speaker != alternative.speaker {
+                        state.push_speaker(alternative.speaker.clone());
+                    }
 
                     let mut buf = gst::Buffer::from_slice(text.into_bytes());
 
@@ -590,12 +654,28 @@ impl TranscriberSrcPad {
 
                             gst::info!(CAT, imp = self, "Parsed translation {:?}", translation);
 
+                            let s = gst::Structure::builder("speechmatics/raw")
+                                .field("translation", &*text)
+                                .field("arrival-time", transcriber.current_running_time())
+                                .field("language-code", &language_code)
+                                .build();
+
+                            gst::trace!(
+                                CAT,
+                                obj = transcriber,
+                                "received translation event, posting message"
+                            );
+
+                            let _ = transcriber.post_message(
+                                gst::message::Element::builder(s).src(&transcriber).build(),
+                            );
+
                             let unsynced_pad = self.state.lock().unwrap().unsynced_pad.clone();
 
                             if let Some(unsynced_pad) = unsynced_pad {
                                 if unsynced_pad.last_flow_result().is_ok() {
                                     let now = transcriber.current_running_time().unwrap();
-                                    let mut buf = gst::Buffer::from_mut_slice(text.into_bytes());
+                                    let mut buf = gst::Buffer::from_slice(text);
                                     {
                                         let buf_mut = buf.get_mut().unwrap();
 
@@ -673,12 +753,37 @@ impl TranscriberSrcPad {
                                 transcript
                             );
 
+                            let s = gst::Structure::builder("speechmatics/raw")
+                                .field("transcript", &*text)
+                                .field("arrival-time", transcriber.current_running_time())
+                                .field(
+                                    "language-code",
+                                    &transcriber
+                                        .imp()
+                                        .settings
+                                        .lock()
+                                        .as_ref()
+                                        .unwrap()
+                                        .language_code,
+                                )
+                                .build();
+
+                            gst::trace!(
+                                CAT,
+                                obj = transcriber,
+                                "received transcript event, posting message"
+                            );
+
+                            let _ = transcriber.post_message(
+                                gst::message::Element::builder(s).src(&transcriber).build(),
+                            );
+
                             let unsynced_pad = self.state.lock().unwrap().unsynced_pad.clone();
 
                             if let Some(unsynced_pad) = unsynced_pad {
                                 if unsynced_pad.last_flow_result().is_ok() {
                                     let now = transcriber.current_running_time().unwrap();
-                                    let mut buf = gst::Buffer::from_mut_slice(text.into_bytes());
+                                    let mut buf = gst::Buffer::from_slice(text);
                                     {
                                         let buf_mut = buf.get_mut().unwrap();
 
@@ -827,9 +932,7 @@ impl Transcriber {
         _mode: gst::PadMode,
         active: bool,
     ) -> Result<(), gst::LoggableError> {
-        if active {
-            pad.imp().start_task()?;
-        } else {
+        if !active {
             pad.imp().stop_task()?;
         }
 
@@ -966,6 +1069,36 @@ impl Transcriber {
                 true
             }
             gst::EventView::Tag(_) => true,
+            gst::EventView::StreamStart(e) => {
+                let srcpads = self.state.lock().unwrap().srcpads.clone();
+                for srcpad in &srcpads {
+                    let sev = gst::event::StreamStart::builder("transcription")
+                        .seqnum(e.seqnum())
+                        .build();
+                    if !srcpad.push_event(sev) {
+                        gst::error!(CAT, obj = srcpad, "Failed to push stream start event");
+                        return false;
+                    }
+
+                    let unsynced_pad = srcpad.imp().state.lock().unwrap().unsynced_pad.clone();
+
+                    if let Some(pad) = unsynced_pad {
+                        let sev = gst::event::StreamStart::builder("unsynced-transcription")
+                            .seqnum(e.seqnum())
+                            .build();
+                        if !pad.push_event(sev) {
+                            gst::error!(CAT, obj = pad, "Failed to push stream start event");
+                            return false;
+                        }
+                    }
+
+                    if let Err(err) = srcpad.imp().start_task() {
+                        gst::error!(CAT, imp = self, "Failed to start srcpad task: {}", err);
+                        return false;
+                    }
+                }
+                true
+            }
             gst::EventView::Caps(_) => {
                 let srcpads = self.state.lock().unwrap().srcpads.clone();
 
@@ -1038,7 +1171,7 @@ impl Transcriber {
                 let data = buffer.map_readable().unwrap();
                 for chunk in data.chunks(8192) {
                     ws_sink
-                        .send(Message::Binary(chunk.to_vec()))
+                        .send(Message::binary(chunk.to_vec()))
                         .await
                         .map_err(|err| {
                             gst::error!(CAT, imp = self, "Failed sending packet: {}", err);
@@ -1053,7 +1186,7 @@ impl Transcriber {
                 };
                 let message = serde_json::to_string(&end_message).unwrap();
 
-                ws_sink.send(Message::Text(message)).await.map_err(|err| {
+                ws_sink.send(Message::text(message)).await.map_err(|err| {
                     gst::error!(CAT, imp = self, "Failed sending packet: {}", err);
                     gst::FlowError::Error
                 })?;
@@ -1205,10 +1338,14 @@ impl Transcriber {
             state.srcpads.len()
         );
 
-        // Workaround for speechmatics sometimes outputting
-        // final punctuation in the next transcript
-        let max_delay = ((settings.latency_ms + settings.lateness_ms) as f32)
-            / (1_000. * late_punctuation_factor as f32);
+        let max_delay = if settings.max_delay_ms == 0 {
+            // Workaround for speechmatics sometimes outputting
+            // final punctuation in the next transcript
+            ((settings.latency_ms + settings.lateness_ms) as f32)
+                / (1_000. * late_punctuation_factor as f32)
+        } else {
+            settings.max_delay_ms as f32 / 1000.
+        };
 
         let start_message = StartRecognition {
             message: "StartRecognition".to_string(),
@@ -1225,6 +1362,10 @@ impl Transcriber {
                 enable_partials: false,
                 max_delay,
                 additional_vocab: state.additional_vocabulary.clone(),
+                diarization: settings.diarization.into(),
+                speaker_diarization_config: SpeakerDiarizationConfig {
+                    max_speakers: settings.max_speakers,
+                },
             },
             translation_config: TranslationConfig {
                 target_languages: translation_languages,
@@ -1234,10 +1375,10 @@ impl Transcriber {
 
         let message = serde_json::to_string(&start_message).unwrap();
 
-        gst::trace!(CAT, imp = self, "Sending start message: {}", message);
+        gst::debug!(CAT, imp = self, "Sending start message: {}", message);
 
         RUNTIME
-            .block_on(ws_sink.send(Message::Text(message)))
+            .block_on(ws_sink.send(Message::text(message)))
             .map_err(|err| {
                 gst::error!(CAT, imp = self, "Failed to send StartRecognition: {err}");
                 gst::error_msg!(
@@ -1393,7 +1534,18 @@ impl Transcriber {
             });
         }
 
+        let srcpads = state.srcpads.clone();
+
         *state = State::default();
+
+        for srcpad in &srcpads {
+            let mut sstate = srcpad.imp().state.lock().unwrap();
+            let unsynced_pad = sstate.unsynced_pad.take();
+            *sstate = TranscriberSrcPadState::default();
+            sstate.unsynced_pad = unsynced_pad;
+        }
+
+        state.srcpads = srcpads;
 
         gst::info!(
             CAT,
@@ -1409,6 +1561,10 @@ impl Transcriber {
         let now = self.obj().current_running_time()?;
 
         let mut state = self.state.lock().unwrap();
+
+        if !state.connected {
+            return None;
+        }
 
         if state.start_time.is_none() {
             state.start_time = Some(now);
@@ -1503,6 +1659,11 @@ impl ObjectImpl for Transcriber {
                     .blurb("Amount of milliseconds to allow for transcription")
                     .default_value(DEFAULT_LATENCY_MS)
                     .build(),
+                glib::ParamSpecUInt::builder("max-delay")
+                    .nick("Max Delay")
+                    .blurb("Max delay to pass to the speechmatics API (0 = use latency)")
+                    .default_value(DEFAULT_LATENCY_MS)
+                    .build(),
                 glib::ParamSpecUInt::builder("lateness")
                     .nick("Lateness")
                     .blurb("Amount of milliseconds to introduce as lateness")
@@ -1543,6 +1704,16 @@ impl ObjectImpl for Transcriber {
                     )
                     .default_value(DEFAULT_ENABLE_LATE_PUNCTUATION_HACK)
                     .mutable_ready()
+                    .build(),
+                glib::ParamSpecEnum::builder_with_default("diarization", DEFAULT_DIARIZATION)
+                    .nick("Diarization")
+                    .blurb("Defines how to separate speakers in the audio")
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecUInt::builder("max-speakers")
+                    .nick("Max Speakers")
+                    .blurb("The maximum number of speakers that may be detected with diarization=speaker")
+                    .default_value(DEFAULT_MAX_SPEAKERS)
                     .build(),
             ]
         });
@@ -1611,6 +1782,10 @@ impl ObjectImpl for Transcriber {
                         .post_message(gst::message::Latency::builder().src(&*self.obj()).build());
                 }
             }
+            "max-delay" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.max_delay_ms = value.get().expect("type checked upstream");
+            }
             "lateness" => {
                 let mut settings = self.settings.lock().unwrap();
                 settings.lateness_ms = value.get().expect("type checked upstream");
@@ -1667,6 +1842,16 @@ impl ObjectImpl for Transcriber {
                 let mut settings = self.settings.lock().unwrap();
                 settings.enable_late_punctuation_hack = value.get().expect("type checked upstream");
             }
+            "diarization" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.diarization = value
+                    .get::<SpeechmaticsTranscriberDiarization>()
+                    .expect("type checked upstream");
+            }
+            "max-speakers" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.max_speakers = value.get().expect("type checked upstream");
+            }
             _ => unimplemented!(),
         }
     }
@@ -1680,6 +1865,10 @@ impl ObjectImpl for Transcriber {
             "latency" => {
                 let settings = self.settings.lock().unwrap();
                 settings.latency_ms.to_value()
+            }
+            "max-delay" => {
+                let settings = self.settings.lock().unwrap();
+                settings.max_delay_ms.to_value()
             }
             "lateness" => {
                 let settings = self.settings.lock().unwrap();
@@ -1718,6 +1907,8 @@ impl ObjectImpl for Transcriber {
                 let settings = self.settings.lock().unwrap();
                 settings.enable_late_punctuation_hack.to_value()
             }
+            "diarization" => self.settings.lock().unwrap().diarization.to_value(),
+            "max-speakers" => self.settings.lock().unwrap().max_speakers.to_value(),
             _ => unimplemented!(),
         }
     }
@@ -1852,6 +2043,9 @@ impl ElementImpl for Transcriber {
         self.obj().add_pad(&pad).unwrap();
         self.obj().add_pad(&unsynced_srcpad).unwrap();
 
+        pad.set_active(true).unwrap();
+        unsynced_srcpad.set_active(true).unwrap();
+
         self.obj().child_added(&pad, &pad.name());
 
         Some(pad.upcast())
@@ -1914,15 +2108,22 @@ struct TranscriberSrcPadSettings {
 }
 
 #[derive(Debug)]
+enum TranscriberOutput {
+    Buffer(gst::Buffer),
+    Event(gst::Event),
+}
+
+#[derive(Debug)]
 struct TranscriberSrcPadState {
     sender: Option<mpsc::Sender<Message>>,
     accumulator: Option<ItemAccumulator>,
-    buffers: VecDeque<gst::Buffer>,
+    output_items: VecDeque<TranscriberOutput>,
     discont: bool,
     send_eos: bool,
     out_segment: gst::FormattedSegment<gst::ClockTime>,
     seqnum: gst::Seqnum,
     unsynced_pad: Option<gst::Pad>,
+    current_speaker: Option<String>,
 }
 
 impl Default for TranscriberSrcPadState {
@@ -1930,12 +2131,13 @@ impl Default for TranscriberSrcPadState {
         Self {
             sender: None,
             accumulator: None,
-            buffers: VecDeque::new(),
+            output_items: VecDeque::new(),
             discont: true,
             send_eos: false,
             out_segment: gst::FormattedSegment::new(),
             seqnum: gst::Seqnum::next(),
             unsynced_pad: None,
+            current_speaker: None,
         }
     }
 }
@@ -1954,7 +2156,24 @@ impl TranscriberSrcPadState {
             self.discont = false;
         }
 
-        self.buffers.push_back(buf);
+        self.output_items.push_back(TranscriberOutput::Buffer(buf));
+    }
+
+    fn push_event(&mut self, event: gst::Event) {
+        self.output_items.push_back(TranscriberOutput::Event(event));
+    }
+
+    fn push_speaker(&mut self, speaker: Option<String>) {
+        let event = gst::event::CustomDownstream::builder(
+            gst::Structure::builder("rstranscribe/speaker-change")
+                .field("speaker", &speaker)
+                .build(),
+        )
+        .build();
+
+        self.current_speaker = speaker;
+
+        self.push_event(event);
     }
 }
 
@@ -1989,7 +2208,31 @@ impl ObjectImpl for TranscriberSrcPad {
     fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
         match pspec.name() {
             OUTPUT_LANG_CODE_PROPERTY => {
-                self.settings.lock().unwrap().language_code = value.get().unwrap()
+                let language_code: Option<String> = value.get().unwrap();
+
+                self.settings.lock().unwrap().language_code = language_code.clone();
+
+                if let Some(language_code) = language_code {
+                    // Make sure our tags do not get overwritten
+                    let sev = gst::event::StreamStart::builder("transcription").build();
+                    let _ = self.obj().store_sticky_event(&sev);
+
+                    let mut tl = gst::TagList::new();
+                    tl.make_mut().add::<gst::tags::LanguageCode>(
+                        &language_code.as_str(),
+                        gst::TagMergeMode::Append,
+                    );
+                    let ev = gst::event::Tag::builder(tl).build();
+                    let _ = self.obj().store_sticky_event(&ev);
+
+                    if let Some(pad) = self.state.lock().unwrap().unsynced_pad.as_ref() {
+                        // Make sure our tags do not get overwritten
+                        let sev =
+                            gst::event::StreamStart::builder("unsynced-transcription").build();
+                        let _ = pad.store_sticky_event(&sev);
+                        let _ = pad.store_sticky_event(&ev);
+                    }
+                }
             }
             _ => unimplemented!(),
         }
