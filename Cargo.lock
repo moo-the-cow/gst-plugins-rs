@@ -2967,6 +2967,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "gst-plugin-dashsink2"
+version = "0.15.0-alpha.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dash-mpd",
+ "gio",
+ "gst-plugin-version-helper",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-audio",
+ "gstreamer-check",
+ "gstreamer-pbutils",
+ "gstreamer-video",
+ "quick-xml",
+ "serde",
+ "sprintf",
+]
+
+[[package]]
 name = "gst-plugin-dav1d"
 version = "0.15.0-alpha.1"
 dependencies = [
