@@ -328,6 +328,7 @@ struct SessionInner {
 
     navigation_handler: Option<NavigationEventHandler>,
     control_events_handler: Option<ControlRequestHandler>,
+    meta_serializer: utils::MetaSerializer,
 }
 
 #[derive(Clone)]
@@ -1293,6 +1294,7 @@ impl SessionInner {
             stats_collection_handle: None,
             navigation_handler: None,
             control_events_handler: None,
+            meta_serializer: utils::MetaSerializer::default(),
         }
     }
 
@@ -1528,6 +1530,24 @@ impl SessionInner {
                 Ok(())
             }
             Err(err) => Err(anyhow!("Could not link producer: {:?}", err)),
+        }
+    }
+
+    fn send_meta(&mut self, mid: &str, buffer: &gst::BufferRef, forward_metas: &HashSet<String>) {
+        if let Some(ref handler) = self.control_events_handler {
+            for meta in self.meta_serializer.process(buffer, forward_metas) {
+                match serde_json::to_string(&utils::InfoMessage {
+                    mid: mid.to_owned(),
+                    info: utils::Info::Meta(meta),
+                }) {
+                    Ok(msg) => {
+                        handler.0 .1.send_string(Some(msg.as_str()));
+                    }
+                    Err(err) => {
+                        gst::warning!(CAT, "Failed to serialize info message: {err:?}",);
+                    }
+                }
+            }
         }
     }
 }
@@ -2795,23 +2815,9 @@ impl BaseWebRTCSink {
         let Some(session) = state.sessions.get(session_id) else {
             return;
         };
-        let session = session.0.lock().unwrap();
+        let mut session = session.0.lock().unwrap();
 
-        if let Some(ref handler) = session.control_events_handler {
-            for meta in utils::serialize_meta(buffer, &settings.forward_metas) {
-                match serde_json::to_string(&utils::InfoMessage {
-                    mid: mid.to_owned(),
-                    info: utils::Info::Meta(meta),
-                }) {
-                    Ok(msg) => {
-                        handler.0 .1.send_string(Some(msg.as_str()));
-                    }
-                    Err(err) => {
-                        gst::warning!(CAT, imp = self, "Failed to serialize info message: {err:?}",);
-                    }
-                }
-            }
-        }
+        session.send_meta(mid, buffer, &settings.forward_metas);
     }
 
     /// Called by the signaller to add a new session
