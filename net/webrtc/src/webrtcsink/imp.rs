@@ -2313,11 +2313,7 @@ impl BaseWebRTCSink {
                 "error",
                 false,
                 glib::closure!(#[watch] instance, move |_signaler: glib::Object, error: String| {
-                    gst::element_error!(
-                        instance,
-                        gst::StreamError::Failed,
-                        ["Signalling error: {}", error]
-                    );
+                    gst::warning!(CAT, obj = instance, "Signalling error: {}", error);
                 }),
             ),
 
@@ -3659,8 +3655,10 @@ impl BaseWebRTCSink {
                         err
                     );
                     remove = true;
+                    drop(session);
                     state_guard = self.state.lock().unwrap();
                     state = state_guard.deref_mut();
+                    session = session_clone.lock().unwrap();
                     break;
                 }
                 drop(session);
