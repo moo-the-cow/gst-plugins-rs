@@ -16,9 +16,12 @@ ths = "ths"
 ines = "ines"
 Ines = "Ines"
 
+# net/ue
+ue = "ue"
+Ue = "Ue"
+
 # net/hlsmultivariantsink
 cros = "cros"
-ue = "ue"
 
 [files]
 extend-exclude = [
