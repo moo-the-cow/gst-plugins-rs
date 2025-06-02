@@ -807,13 +807,16 @@ impl Session {
             }
             srcpad.set_target(Some(&ghostpad)).unwrap();
         } else {
-            gst::debug!(
+            gst::warning!(
                 CAT,
                 obj = element,
                 "Unused webrtcbin pad {} {:?}",
                 webrtcbin_pad.name(),
                 webrtcbin_pad.current_caps(),
             );
+            webrtcbin_pad.add_probe(gst::PadProbeType::DATA_DOWNSTREAM, |_, _| {
+                gst::PadProbeReturn::Drop
+            });
         }
         ghostpad
     }
