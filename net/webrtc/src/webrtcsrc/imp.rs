@@ -921,8 +921,25 @@ impl Session {
                             &[&gst_webrtc::WebRTCRTPTransceiverDirection::Recvonly, &caps])
                     });
 
+                    let fec_type = {
+                        let video_caps = gst::Caps::builder("application/x-rtp")
+                            .field("media", "video")
+                            .build();
+
+                        if caps.can_intersect(&video_caps) {
+                            gst_webrtc::WebRTCFECType::UlpRed
+                        } else {
+                            gst_webrtc::WebRTCFECType::None
+                        }
+                    };
+                    gst::debug!(
+                        CAT,
+                        obj = element,
+                        "Choosing FEC type {fec_type:?} for {caps:?}"
+                    );
+
                     transceiver.set_property("do_nack", do_retransmission);
-                    transceiver.set_property("fec-type", gst_webrtc::WebRTCFECType::UlpRed);
+                    transceiver.set_property("fec-type", fec_type);
                     transceiver.set_property("codec-preferences", caps);
                 }
             } else {
