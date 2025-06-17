@@ -696,7 +696,8 @@ impl FallbackSwitch {
          *    duration). If we get woken early, and became the active pad, then output the
          *    buffer.
          *  4. This is the active pad:
-         *    - sleep until the buffer running time, then check if we're still active
+         *    - If it's the highest priority (0), don't wait and push straight away
+         *    - Else sleep until the buffer running time, then check if we're still active
          */
 
         /* see if we should become the active pad */
@@ -827,12 +828,15 @@ impl FallbackSwitch {
             }
         }
 
-        if let Some(clock_id) = &output_clockid {
-            MutexGuard::unlocked(&mut state, || {
-                let (_res, _) = clock_id.wait();
-            });
+        // No need to wait if it's the active pad and it's top priority
+        if !is_active || pad.imp().settings.lock().priority != 0 {
+            if let Some(clock_id) = &output_clockid {
+                MutexGuard::unlocked(&mut state, || {
+                    let (_res, _) = clock_id.wait();
+                });
 
-            is_active = self.active_sinkpad.lock().as_ref() == Some(pad);
+                is_active = self.active_sinkpad.lock().as_ref() == Some(pad);
+            }
         }
 
         let pad_state = pad_imp.state.lock();
