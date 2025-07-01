@@ -30,6 +30,7 @@ members = [
     "net/aws",
     "net/hlsmultivariantsink",
     "net/hlssink3",
+    "net/icecast",
     "net/mpegtslive",
     "net/ndi",
     "net/onvif",
