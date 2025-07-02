@@ -21,6 +21,7 @@ use gst::glib;
 use gst::prelude::*;
 mod common;
 mod moqdemux;
+mod moqmux;
 mod quinnconnection;
 mod quinnquicdemux;
 pub mod quinnquicmeta;
@@ -45,6 +46,7 @@ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
     quinnquicdemux::register(plugin)?;
     quinnquicmux::register(plugin)?;
     moqdemux::register(plugin)?;
+    moqmux::register(plugin)?;
     quinnroqmux::register(plugin)?;
     quinnroqdemux::register(plugin)?;
     quinnquicsink::register(plugin)?;

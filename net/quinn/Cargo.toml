@@ -13,6 +13,7 @@ rust-version.workspace = true
 [dependencies]
 glib.workspace = true
 gst.workspace = true
+gst-app.workspace = true
 gst-base = { workspace = true, features = ["v1_22"] }
 tokio = { version = "1.36.0", default-features = false, features = ["time", "rt-multi-thread", "macros"] }
 futures = "0.3.30"
