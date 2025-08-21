@@ -91,13 +91,13 @@ Make sure `webrtcbin` is installed.
 gst-inspect-1.0 webrtcbin
 ```
 
-In case that `webrtcbin` is not installed, the pipeline wil result in the following error
+In case that `webrtcbin` is not installed, the pipeline will result in the following error
 
 ```
 element factory 'webrtcbin' not found
 ```
 
-`webrtcbin` is part ot [`gst-plugins-bad`](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/tree/main/subprojects/gst-plugins-bad)
+`webrtcbin` is part of [`gst-plugins-bad`](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/tree/main/subprojects/gst-plugins-bad)
 
 ## Usage (embedded services)
 
