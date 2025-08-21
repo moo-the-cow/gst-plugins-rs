@@ -85,6 +85,20 @@ cargo build
 npm --prefix gstwebrtc-api/ run build
 ```
 
+Make sure `webrtcbin` is installed.
+
+```shell
+gst-inspect-1.0 webrtcbin
+```
+
+In case that `webrtcbin` is not installed, the pipeline wil result in the following error
+
+```
+element factory 'webrtcbin' not found
+```
+
+`webrtcbin` is part ot [`gst-plugins-bad`](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/tree/main/subprojects/gst-plugins-bad)
+
 ## Usage (embedded services)
 
 `webrtcsink` can optionally instantiate a signalling server and a web server.
