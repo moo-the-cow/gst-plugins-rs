@@ -3349,6 +3349,7 @@ name = "gst-plugin-spotify"
 version = "0.15.0-alpha.1"
 dependencies = [
  "anyhow",
+ "env_filter",
  "futures",
  "gst-plugin-version-helper",
  "gstreamer",
@@ -3356,6 +3357,7 @@ dependencies = [
  "librespot-core",
  "librespot-metadata",
  "librespot-playback",
+ "log",
  "tokio",
  "url",
 ]
@@ -3686,6 +3688,7 @@ dependencies = [
  "itertools 0.14.0",
  "kstring",
  "libc",
+ "log",
  "muldiv",
  "num-integer",
  "num-rational",

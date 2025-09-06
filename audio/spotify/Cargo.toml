@@ -18,10 +18,12 @@ librespot-metadata = { version = "0.7", default-features = false }
 librespot-playback = { version = "0.7", default-features = false, features = [
     'passthrough-decoder',
 ] }
+log = "0.4"
 tokio = { version = "1.0", features = ["rt-multi-thread"] }
 futures = "0.3"
 anyhow = "1.0"
 url = "2.3"
+env_filter = "0.1"
 
 [lib]
 name = "gstspotify"
