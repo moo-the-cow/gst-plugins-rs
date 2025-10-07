@@ -108,6 +108,7 @@ const DEFAULT_CHUNK_DURATION: Option<gst::ClockTime> = gst::ClockTime::NONE;
 const DEFAULT_HEADER_UPDATE_MODE: super::HeaderUpdateMode = super::HeaderUpdateMode::None;
 const DEFAULT_WRITE_MFRA: bool = false;
 const DEFAULT_WRITE_MEHD: bool = false;
+const DEFAULT_WRITE_SIDX: bool = false;
 const DEFAULT_INTERLEAVE_BYTES: Option<u64> = None;
 const DEFAULT_INTERLEAVE_TIME: Option<gst::ClockTime> = Some(gst::ClockTime::from_mseconds(250));
 const DEFAULT_WRITE_EDTS_MODE: WriteEdtsMode = WriteEdtsMode::Auto;
@@ -124,6 +125,7 @@ struct Settings {
     header_update_mode: super::HeaderUpdateMode,
     write_mfra: bool,
     write_mehd: bool,
+    write_sidx: bool,
     interleave_bytes: Option<u64>,
     interleave_time: Option<gst::ClockTime>,
     movie_timescale: u32,
@@ -143,6 +145,7 @@ impl Default for Settings {
             header_update_mode: DEFAULT_HEADER_UPDATE_MODE,
             write_mfra: DEFAULT_WRITE_MFRA,
             write_mehd: DEFAULT_WRITE_MEHD,
+            write_sidx: DEFAULT_WRITE_SIDX,
             interleave_bytes: DEFAULT_INTERLEAVE_BYTES,
             interleave_time: DEFAULT_INTERLEAVE_TIME,
             movie_timescale: 0,
@@ -3180,7 +3183,7 @@ impl FMP4Mux {
             state.sent_headers = true;
         }
 
-        // TODO: Write sidx boxes before moof and rewrite once offsets are known
+        // TODO: Write prft boxes before moof
 
         let sequence_number = state.sequence_number;
         // If this is the last chunk of a fragment then increment the sequence number for the
@@ -3196,6 +3199,7 @@ impl FMP4Mux {
                 streams: streams.as_slice(),
                 buffers: interleaved_buffers.as_slice(),
                 last_fragment: at_eos,
+                write_sidx: settings.write_sidx,
             })
             .map_err(|err| {
                 gst::error!(
@@ -3989,6 +3993,12 @@ impl ObjectImpl for FMP4Mux {
                     .default_value(DEFAULT_WRITE_MEHD)
                     .mutable_ready()
                     .build(),
+                glib::ParamSpecBoolean::builder("write-sidx")
+                    .nick("Write sidx boxes")
+                    .blurb("Write segment index boxes with track buffers details and references before moof (sidx boxes are not updated in chunked mode)")
+                    .default_value(DEFAULT_WRITE_SIDX)
+                    .mutable_ready()
+                    .build(),
                 glib::ParamSpecUInt64::builder("interleave-bytes")
                     .nick("Interleave Bytes")
                     .blurb("Interleave between streams in bytes")
@@ -4137,6 +4147,11 @@ impl ObjectImpl for FMP4Mux {
                 settings.write_mehd = value.get().expect("type checked upstream");
             }
 
+            "write-sidx" => {
+                let mut settings = self.settings.lock().unwrap();
+                settings.write_sidx = value.get().expect("type checked upstream");
+            }
+
             "interleave-bytes" => {
                 let mut settings = self.settings.lock().unwrap();
                 settings.interleave_bytes = match value.get().expect("type checked upstream") {
@@ -4207,6 +4222,11 @@ impl ObjectImpl for FMP4Mux {
             "write-mehd" => {
                 let settings = self.settings.lock().unwrap();
                 settings.write_mehd.to_value()
+            }
+
+            "write-sidx" => {
+                let settings = self.settings.lock().unwrap();
+                settings.write_sidx.to_value()
             }
 
             "interleave-bytes" => {
