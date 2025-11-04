@@ -915,7 +915,7 @@ dependencies = [
  "bitflags 2.10.0",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.12.1",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -3723,6 +3723,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gst-plugin-vvenc"
+version = "0.14.0-alpha.1"
+dependencies = [
+ "atomic_refcell",
+ "bytemuck",
+ "gst-plugin-version-helper",
+ "gstreamer",
+ "gstreamer-audio",
+ "gstreamer-check",
+ "gstreamer-video",
+ "vvenc",
+]
+
+[[package]]
 name = "gst-plugin-webp"
 version = "0.15.0-alpha.1"
 dependencies = [
@@ -5088,15 +5102,6 @@ name = "itertools"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba291022dbbd398a455acf126c1e341954079855bc60dfdda641363bd6922569"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
 dependencies = [
  "either",
 ]
@@ -8931,6 +8936,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
+name = "vsprintf"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aec2f81b75ca063294776b4f7e8da71d1d5ae81c2b1b149c8d89969230265d63"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
 name = "vvdec"
 version = "0.6.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8949,6 +8964,27 @@ dependencies = [
  "bindgen 0.71.1",
  "cmake",
  "system-deps",
+]
+
+[[package]]
+name = "vvenc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "284b509fe60f7f623719fed06bb680063a6c752da5d1af0cf707dfe7c49cfdfe"
+dependencies = [
+ "thiserror 2.0.12",
+ "vsprintf",
+ "vvenc-sys",
+]
+
+[[package]]
+name = "vvenc-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b10867a0340a31822768c8eb42ab63ade30ad4a5d0f48c8121ca14eb816853e6"
+dependencies = [
+ "bindgen 0.71.1",
+ "pkg-config",
 ]
 
 [[package]]

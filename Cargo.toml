@@ -68,6 +68,7 @@ members = [
     "video/skia",
     "video/videofx",
     "video/vvdec",
+    "video/vvenc",
     "video/webp",
 ]
 
@@ -172,3 +173,4 @@ gst-tag = { package = "gstreamer-tag", git = "https://gitlab.freedesktop.org/gst
 gst-utils = { package = "gstreamer-utils", git = "https://gitlab.freedesktop.org/gstreamer/gstreamer-rs", branch = "main" }
 gst-video = { package = "gstreamer-video", git = "https://gitlab.freedesktop.org/gstreamer/gstreamer-rs", branch = "main" }
 gst-webrtc = { package = "gstreamer-webrtc", git = "https://gitlab.freedesktop.org/gstreamer/gstreamer-rs", branch = "main" }
+
