@@ -1531,6 +1531,22 @@ impl SessionInner {
             .link(&webrtc_pad.pad)
             .with_context(|| format!("Connecting input stream for {}", self.peer_id))?;
 
+        if std::env::var_os("GST_DEBUG_DUMP_DOT_DIR").is_some() {
+            srcpad.connect("notify::caps", false, {
+                let pipeline_weak = self.pipeline.downgrade();
+                let filename = format!("webrtcsink-peer-{}-{}-negotiated", self.id, stream_name);
+                move |_| {
+                    let pipeline = pipeline_weak.upgrade()?;
+                    pipeline.debug_to_dot_file_with_ts(
+                        gst::DebugGraphDetails::all(),
+                        &filename
+                    );
+
+                    None
+                }
+            });
+        }
+
         match producer.add_consumer(&appsrc) {
             Ok(link) => {
                 self.links.insert(webrtc_pad.ssrc, link);
