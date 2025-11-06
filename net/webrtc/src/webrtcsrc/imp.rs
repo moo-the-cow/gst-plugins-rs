@@ -829,62 +829,77 @@ impl SessionInner {
         let webrtcbin = self.webrtcbin();
         let direction = gst_webrtc::WebRTCRTPTransceiverDirection::Recvonly;
         let mut pt = 96..127;
+        let mut audio_caps = gst::Caps::new_empty();
+        let mut video_caps = gst::Caps::new_empty();
         let settings = element.imp().settings.lock().unwrap();
-        let caps = settings
+
+        settings
             .video_codecs
             .iter()
             .chain(settings.audio_codecs.iter())
-            .map(|codec| {
+            .for_each(|codec| {
                 let name = &codec.name;
 
                 let Some(pt) = pt.next() else {
                     gst::warning!(
                         CAT,
                         obj = element,
-                        "exhausted the list of dynamic payload types, not adding transceiver for {name}"
+                        "exhausted the list of dynamic payload types, not adding {name} to the transceiver"
                     );
-                    return None;
+                   return;
                 };
 
-                let (media, clock_rate) = if codec.is_video() {
-                    ("video", codec.clock_rate().unwrap_or(90000))
+                let (caps, media, clock_rate) = if codec.is_video() {
+                   (video_caps.get_mut().unwrap(), "video", codec.clock_rate().unwrap_or(90000))
                 } else {
-                    ("audio", codec.clock_rate().unwrap_or(48000))
+                   (audio_caps.get_mut().unwrap(), "audio", codec.clock_rate().unwrap_or(48000))
                 };
 
-                let mut caps = gst::Caps::new_empty();
-                {
-                    let caps = caps.get_mut().unwrap();
-                    let mut s = gst::Structure::builder("application/x-rtp")
-                        .field("media", media)
-                        .field("payload", pt)
-                        .field("encoding-name", name.as_str())
-                        .field("clock-rate", clock_rate)
-                        .build();
+                let mut s = gst::Structure::builder("application/x-rtp")
+                    .field("media", media)
+                    .field("payload", pt)
+                    .field("encoding-name", name.as_str())
+                    .field("clock-rate", clock_rate)
+                    .build();
 
-                    if name.eq_ignore_ascii_case("H264") {
-                        // support the constrained-baseline profile for now
-                        // TODO: extend this to other supported profiles by querying the decoders
-                        s.set("profile-level-id", "42e016");
-                    }
-
-                    caps.append_structure(s);
+                if name.eq_ignore_ascii_case("H264") {
+                    // support the constrained-baseline profile for now
+                    // TODO: extend this to other supported profiles by querying the decoders
+                    s.set("profile-level-id", "42e016");
                 }
-                Some(caps)
+
+                caps.append_structure(s);
             });
 
-        for c in caps.flatten() {
-            gst::info!(CAT, obj = element, "Adding transceiver with caps: {c:#?}");
-            let transceiver = webrtcbin.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>(
-                "add-transceiver",
-                &[&direction, &c],
-            );
+        gst::info!(
+            CAT,
+            obj = element,
+            "Adding transceiver with video caps: {video_caps:#?}"
+        );
+        let transceiver = webrtcbin.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>(
+            "add-transceiver",
+            &[&direction, &video_caps],
+        );
 
-            transceiver.set_property("do_nack", settings.do_retransmission);
-            transceiver.set_property("fec-type", gst_webrtc::WebRTCFECType::UlpRed);
-        }
+        transceiver.set_property("do_nack", settings.do_retransmission);
+        transceiver.set_property("fec-type", gst_webrtc::WebRTCFECType::UlpRed);
+
+        gst::info!(
+            CAT,
+            obj = element,
+            "Adding transceiver with audio caps: {audio_caps:#?}"
+        );
+        let transceiver = webrtcbin.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>(
+            "add-transceiver",
+            &[&direction, &audio_caps],
+        );
+
+        transceiver.set_property("do_nack", settings.do_retransmission);
+        transceiver.set_property("fec-type", gst_webrtc::WebRTCFECType::UlpRed);
 
         let webrtcbin_weak = webrtcbin.downgrade();
+        drop(settings);
+
         let promise = gst::Promise::with_change_func(glib::clone!(
             #[weak (rename_to = ele)]
             element,
