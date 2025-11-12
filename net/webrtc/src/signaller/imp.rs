@@ -410,6 +410,7 @@ impl Signaller {
                         }
                         p::OutgoingMessage::SessionStarted {
                             peer_id,
+                            consumer_peer_id: _,
                             session_id,
                         } => {
                             self.obj()
