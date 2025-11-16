@@ -3303,6 +3303,7 @@ dependencies = [
 name = "gst-plugin-quinn"
 version = "0.15.0-alpha.1"
 dependencies = [
+ "anyhow",
  "async-channel",
  "bytes",
  "clap",
@@ -3312,20 +3313,26 @@ dependencies = [
  "glib",
  "gst-plugin-version-helper",
  "gstreamer",
+ "gstreamer-app",
  "gstreamer-base",
  "gstreamer-check",
+ "gstreamer-pbutils",
  "itertools 0.14.0",
+ "moq-catalog",
+ "moq-transport",
  "quinn",
  "quinn-proto",
  "rcgen",
  "rustls 0.23.35",
  "rustls-pemfile 2.2.0",
  "rustls-pki-types",
+ "serde_json",
  "serial_test",
  "thiserror 2.0.17",
  "tokio",
+ "tokio-stream",
  "url",
- "web-transport-quinn",
+ "web-transport-quinn 0.9.0",
 ]
 
 [[package]]
@@ -5623,6 +5630,28 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "moq-catalog"
+version = "0.2.2"
+source = "git+https://github.com/englishm/moq-rs.git?rev=db3b46b776a0066a62974b46d02996ba6b671984#db3b46b776a0066a62974b46d02996ba6b671984"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "moq-transport"
+version = "0.11.0"
+source = "git+https://github.com/englishm/moq-rs.git?rev=db3b46b776a0066a62974b46d02996ba6b671984#db3b46b776a0066a62974b46d02996ba6b671984"
+dependencies = [
+ "bytes",
+ "futures",
+ "log",
+ "paste",
+ "thiserror 1.0.69",
+ "tokio",
+ "web-transport",
 ]
 
 [[package]]
@@ -9081,6 +9110,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-transport"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4703a5ad424f8eca7860903b94f6ed747cf58bebba3081ede78e84493a12440c"
+dependencies = [
+ "bytes",
+ "thiserror 1.0.69",
+ "web-transport-quinn 0.3.4",
+ "web-transport-wasm",
+]
+
+[[package]]
 name = "web-transport-proto"
 version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9090,6 +9131,24 @@ dependencies = [
  "http 1.3.1",
  "thiserror 2.0.17",
  "url",
+]
+
+[[package]]
+name = "web-transport-quinn"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3020b51cda10472a365e42d9a701916d4f04d74cc743de08246ef6a421c2d137"
+dependencies = [
+ "bytes",
+ "futures",
+ "http 1.3.1",
+ "log",
+ "quinn",
+ "quinn-proto",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "web-transport-proto",
 ]
 
 [[package]]
@@ -9119,6 +9178,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07665af67c56637c938425911b9b5a4f6aaea45709354e4656b9e2de45768c68"
 dependencies = [
  "bytes",
+]
+
+[[package]]
+name = "web-transport-wasm"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e8f572ad133af04a5aa4a207d48d3f6a2f1f3006aa1b8f0d774d28c085d699"
+dependencies = [
+ "bytes",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

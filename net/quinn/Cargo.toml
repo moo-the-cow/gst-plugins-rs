@@ -13,6 +13,7 @@ rust-version.workspace = true
 [dependencies]
 glib.workspace = true
 gst.workspace = true
+gst-app.workspace = true
 gst-base = { workspace = true, features = ["v1_22"] }
 tokio = { version = "1.36.0", default-features = false, features = ["time", "rt-multi-thread", "macros"] }
 futures = "0.3.30"
@@ -29,6 +30,12 @@ itertools = "0.14"
 env_logger = "0.11"
 web-transport-quinn = { version = "0.9", default-features = false, features = ["ring"] }
 url = "2.5.2"
+gst-pbutils = { workspace = true, features = ["v1_22"] }
+tokio-stream = "0.1.11"
+moq-transport = { git = "https://github.com/englishm/moq-rs.git", rev = "db3b46b776a0066a62974b46d02996ba6b671984" }
+moq-catalog = { git = "https://github.com/englishm/moq-rs.git", rev = "db3b46b776a0066a62974b46d02996ba6b671984"  }
+serde_json = "1.0"
+anyhow = "1.0"
 
 [dev-dependencies]
 gst-check = { workspace = true, features = ["v1_20"] }
