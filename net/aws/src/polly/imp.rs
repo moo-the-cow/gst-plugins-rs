@@ -348,12 +348,12 @@ impl Polly {
                     if pts > position {
                         max_overflow
                     } else {
-                        let budget = pts + max_overflow - position;
+                        let budget = (pts + max_overflow).saturating_sub(position);
                         pts = position;
                         budget
                     }
                 }
-                None => 2 * gst::ClockTime::SECOND,
+                None => max_overflow,
             };
 
             gst::debug!(CAT, "Overflow budget: {}", overflow_budget);
