@@ -43,7 +43,7 @@ fn test_send_receive_without_datagram() {
         assert!(h1.push(make_buffer(content)) == Ok(gst::FlowSuccess::Ok));
 
         // Wait a bit before sending Eos and shutting down the pipeline
-        thread::sleep(std::time::Duration::from_secs(2));
+        thread::sleep(std::time::Duration::from_millis(50));
 
         h1.push_event(gst::event::Eos::new());
 
@@ -56,6 +56,8 @@ fn test_send_receive_without_datagram() {
     h2.add_parse("quinnquicsrc secure-connection=false");
 
     h2.play();
+
+    thread::sleep(std::time::Duration::from_millis(50));
 
     let buf = h2.pull_until_eos().unwrap().unwrap();
 
@@ -88,7 +90,7 @@ fn test_send_receive_with_datagram() {
         assert!(h1.push(make_buffer(content)) == Ok(gst::FlowSuccess::Ok));
 
         // Wait a bit before sending Eos and shutting down the pipeline
-        thread::sleep(std::time::Duration::from_secs(2));
+        thread::sleep(std::time::Duration::from_millis(50));
 
         h1.push_event(gst::event::Eos::new());
 
@@ -103,6 +105,8 @@ fn test_send_receive_with_datagram() {
     );
 
     h2.play();
+
+    thread::sleep(std::time::Duration::from_millis(50));
 
     let buf = h2.pull_until_eos().unwrap().unwrap();
 
