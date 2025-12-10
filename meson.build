@@ -107,6 +107,7 @@ plugins = {
   },
   'deepgram': {'library': 'libgstdeepgram'},
   'mpegtslive': {'library': 'libgstmpegtslive'},
+  'dash': {'library': 'libgstdashsink2'},
   'hlsmultivariantsink': {'library': 'libgsthlsmultivariantsink'},
   'hlssink3': {'library': 'libgsthlssink3'},
   'ndi': {'library': 'libgstndi'},

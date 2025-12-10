@@ -29,6 +29,7 @@ members = [
 
     "net/aws",
     "net/deepgram",
+    "net/dash",
     "net/hlsmultivariantsink",
     "net/hlssink3",
     "net/mpegtslive",
