@@ -66,6 +66,8 @@ fn send_receive(src_pipeline_props: &str, sink_pipeline_props: &str) {
 
     h2.play();
 
+    thread::sleep(std::time::Duration::from_millis(50));
+
     let buf = h2.pull_until_eos().unwrap().unwrap();
 
     assert_eq!(
