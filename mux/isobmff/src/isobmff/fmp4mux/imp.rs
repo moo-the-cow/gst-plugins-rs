@@ -3892,7 +3892,7 @@ impl FMP4Mux {
                 TrackConfiguration {
                     trak_timescale,
                     delta_frames: s.delta_frames,
-                    caps: s.caps.clone(),
+                    caps: vec![s.caps.clone()],
                     extra_header_data: s.extra_header_data.clone(),
                     codec_specific_boxes: s.codec_specific_boxes.clone(),
                     language_code: s.language_code,

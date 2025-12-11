@@ -21,6 +21,8 @@ pub struct ExpectedConfiguration {
     pub audio_channel_count: u16,
     pub audio_sample_rate: mp4_atom::FixedPoint<u16>,
     pub audio_sample_size: u16,
+    pub codecs_len: u32,
+    pub codecs: Vec<mp4_atom::Codec>,
 }
 
 impl Default for ExpectedConfiguration {
@@ -39,6 +41,8 @@ impl Default for ExpectedConfiguration {
             audio_channel_count: 0,
             audio_sample_rate: 0.into(),
             audio_sample_size: 0,
+            codecs_len: 1,
+            codecs: Vec::new(),
         }
     }
 }
@@ -248,7 +252,7 @@ fn check_stsc_sanity(stsc: &mp4_atom::Stsc, expected_config: &ExpectedConfigurat
 }
 
 fn check_stsd_sanity(stsd: &mp4_atom::Stsd, expected_config: &ExpectedConfiguration) {
-    assert_eq!(stsd.codecs.len(), 1);
+    assert_eq!(stsd.codecs.len(), expected_config.codecs_len as usize);
     let codec = &stsd.codecs[0];
     match codec {
         mp4_atom::Codec::Avc1(avc1) => {
@@ -332,6 +336,17 @@ fn check_stsd_sanity(stsd: &mp4_atom::Stsd, expected_config: &ExpectedConfigurat
         mp4_atom::Codec::Unknown(four_cc) => {
             todo!("Unsupported codec type: {:?}", four_cc);
         }
+    }
+
+    for (idx, codec) in expected_config.codecs.iter().enumerate() {
+        let stsd_codec = stsd.codecs.get(idx);
+        if let (Some(mp4_atom::Codec::Avc1(avc_found)), mp4_atom::Codec::Avc1(avc_expected)) =
+            (stsd_codec, codec)
+        {
+            assert_eq!(avc_found.visual.width, avc_expected.visual.width);
+            assert_eq!(avc_found.visual.height, avc_expected.visual.height);
+        }
+        // TODO: check other codecs
     }
 }
 

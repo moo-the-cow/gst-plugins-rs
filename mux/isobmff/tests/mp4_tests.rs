@@ -7,7 +7,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //
 
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 #[cfg(feature = "v1_28")]
 use std::{io::Seek as _, sync::LazyLock};
 
@@ -1193,4 +1197,155 @@ fn test_taic_stai_x264_not_enabled() {
 fn test_taic_x264_no_sync() {
     init();
     test_taic_encode_cannot_sync("x264enc");
+}
+
+#[test]
+fn test_caps_change() {
+    init();
+
+    let get_caps = |width: i32, height: i32| -> gst::Caps {
+        gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", width)
+            .field("height", height)
+            .field("framerate", gst::Fraction::new(30, 1))
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .field("multiview-mode", "mono")
+            .field("interlace-mode", "progressive")
+            .build()
+    };
+
+    let filename = "caps_change_mp4.mp4".to_string();
+    let temp_dir = tempdir().unwrap();
+    let temp_file_path = temp_dir.path().join(filename);
+    let location = temp_file_path.as_path();
+    let number_of_frames = 60i32;
+
+    let pipeline = gst::Pipeline::builder().name("caps-change-test").build();
+
+    let videotestsrc = gst::ElementFactory::make("videotestsrc")
+        .property("num-buffers", number_of_frames)
+        .property("is-live", true)
+        .build()
+        .unwrap();
+
+    let capsfilter = gst::ElementFactory::make("capsfilter")
+        .name("capsf")
+        .property("caps", get_caps(320, 240))
+        .property_from_str("caps-change-mode", "delayed")
+        .build()
+        .unwrap();
+
+    let Ok(encoder) = gst::ElementFactory::make("x264enc")
+        .name("video_encoder")
+        .property("bframes", 0u32)
+        .build()
+    else {
+        println!("could not build encoding pipeline");
+        return;
+    };
+
+    let mux = gst::ElementFactory::make("isomp4mux").build().unwrap();
+    let sink = gst::ElementFactory::make("filesink")
+        .property("location", location)
+        .build()
+        .unwrap();
+
+    pipeline
+        .add_many([&videotestsrc, &capsfilter, &encoder, &mux, &sink])
+        .unwrap();
+
+    gst::Element::link_many([&videotestsrc, &capsfilter, &encoder, &mux, &sink]).unwrap();
+
+    let pipeline_weak = pipeline.downgrade();
+    let buffer_count = Arc::new(Mutex::new(1u32));
+    let next_resolutions = [(640, 480), (1080, 720), (1920, 1080)];
+
+    videotestsrc.static_pad("src").unwrap().add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_pad, _info| {
+            let mut buffer_count = buffer_count.lock().unwrap();
+
+            // Check if we need to change resolution (every 10 buffers)
+            if *buffer_count % 10 == 0 {
+                let resolution_index = (*buffer_count / 10 - 1) as usize;
+
+                if let Some(&(w, h)) = next_resolutions.get(resolution_index) {
+                    let pipeline = pipeline_weak.upgrade().unwrap();
+                    let capsfilter = pipeline.by_name("capsf").unwrap();
+                    let caps = get_caps(w, h);
+
+                    capsfilter.set_property("caps", caps);
+                }
+            }
+
+            *buffer_count += 1;
+
+            gst::PadProbeReturn::Ok
+        },
+    );
+
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("Unable to set the pipeline to the `Playing` state");
+
+    for msg in pipeline.bus().unwrap().iter_timed(gst::ClockTime::NONE) {
+        use gst::MessageView;
+
+        match msg.view() {
+            MessageView::Eos(..) => break,
+            MessageView::Error(err) => {
+                panic!(
+                    "Error from {:?}: {} ({:?})",
+                    err.src().map(|s| s.path_string()),
+                    err.error(),
+                    err.debug()
+                );
+            }
+            _ => (),
+        }
+    }
+
+    pipeline
+        .set_state(gst::State::Null)
+        .expect("Unable to set the pipeline to the `Null` state");
+
+    let codecs: Vec<mp4_atom::Codec> = [(320, 240), (640, 480), (1080, 720), (1920, 1080)]
+        .iter()
+        .map(|(width, height)| {
+            mp4_atom::Codec::Avc1(mp4_atom::Avc1 {
+                visual: mp4_atom::Visual {
+                    width: *width as u16,
+                    height: *height as u16,
+                    ..Default::default()
+                },
+                avcc: mp4_atom::Avcc::default(),
+                ..Default::default()
+            })
+        })
+        .collect();
+
+    check_generic_single_trak_file_structure(
+        location,
+        b"iso4".into(),
+        0,
+        vec![
+            b"avc1".into(),
+            b"iso4".into(),
+            b"isom".into(),
+            b"mp41".into(),
+            b"mp42".into(),
+        ],
+        ExpectedConfiguration {
+            is_audio: false,
+            width: 320,
+            height: 240,
+            has_ctts: false,
+            has_stss: true,
+            is_fragmented: false,
+            codecs_len: 4,
+            codecs,
+            ..Default::default()
+        },
+    );
 }

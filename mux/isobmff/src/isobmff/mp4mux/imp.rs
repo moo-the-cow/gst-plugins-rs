@@ -150,7 +150,11 @@ struct Stream {
     pre_queue: VecDeque<(gst::FormattedSegment<gst::ClockTime>, gst::Buffer)>,
 
     /// Currently configured caps for this stream.
-    caps: gst::Caps,
+    caps: Vec<gst::Caps>,
+
+    /// Current sample description index.
+    sample_desc_idx: u32,
+
     /// Whether this stream is intra-only and has frame reordering.
     delta_frames: DeltaFrames,
     /// Whether this stream might have header frames without timestamps that should be ignored.
@@ -277,7 +281,7 @@ impl Stream {
             return trak_timescale;
         }
 
-        let s = self.caps.structure(0).unwrap();
+        let s = self.caps().structure(0).unwrap();
 
         if let Ok(fps) = s.get::<gst::Fraction>("framerate") {
             if fps.numer() == 0 {
@@ -337,6 +341,10 @@ impl Stream {
         } else {
             None
         }
+    }
+
+    fn caps(&self) -> &gst::Caps {
+        self.caps.last().unwrap()
     }
 }
 
@@ -410,7 +418,7 @@ impl MP4Mux {
         };
 
         let timescale = stream
-            .caps
+            .caps()
             .structure(0)
             .unwrap()
             .get::<i32>("rate")
@@ -827,7 +835,7 @@ impl MP4Mux {
 
                     // If the stream is AV1, we need  to parse the SequenceHeader OBU to include in the
                     // extra data of the 'av1C' box. It makes the stream playable in some browsers.
-                    let s = stream.caps.structure(0).unwrap();
+                    let s = stream.caps().structure(0).unwrap();
                     if !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
                         && s.name().as_str() == "video/x-av1"
                     {
@@ -1315,11 +1323,19 @@ impl MP4Mux {
             stream.queued_chunk_time += duration;
             stream.queued_chunk_bytes += buffer.size() as u64;
 
+            gst::trace!(
+                CAT,
+                obj = stream.sinkpad,
+                "Pushing sample with sample description index {}",
+                stream.sample_desc_idx,
+            );
+
             stream.chunks.last_mut().unwrap().samples.push(Sample {
                 sync_point: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
                 duration,
                 composition_time_offset,
                 size: buffer.size() as u32,
+                sample_desc_idx: stream.sample_desc_idx,
             });
 
             {
@@ -1619,7 +1635,8 @@ impl MP4Mux {
             state.streams.push(Stream {
                 sinkpad: pad,
                 pre_queue: VecDeque::new(),
-                caps,
+                caps: vec![caps],
+                sample_desc_idx: 1,
                 delta_frames,
                 discard_header_buffers,
                 chunks: Vec::new(),
@@ -1665,8 +1682,8 @@ impl MP4Mux {
                 }
             };
 
-            let st_a = order_of_caps(&a.caps);
-            let st_b = order_of_caps(&b.caps);
+            let st_a = order_of_caps(a.caps());
+            let st_b = order_of_caps(b.caps());
 
             if st_a == st_b {
                 return a.sinkpad.name().cmp(&b.sinkpad.name());
@@ -1890,8 +1907,17 @@ impl AggregatorImpl for MP4Mux {
                 }
 
                 if let Some(filter_caps) = q.filter() {
-                    let res = filter_caps
+                    let mut res = filter_caps
                         .intersect_with_mode(&allowed_caps, gst::CapsIntersectMode::First);
+
+                    // If the caps changed build new caps
+                    if res.is_empty() || !res.is_fixed() {
+                        res = filter_caps.intersect_with_mode(
+                            &aggregator_pad.pad_template_caps(),
+                            gst::CapsIntersectMode::First,
+                        );
+                    }
+
                     q.set_result(&res);
                 } else {
                     q.set_result(&allowed_caps);
@@ -2050,6 +2076,42 @@ impl AggregatorImpl for MP4Mux {
 
                 self.parent_sink_event(aggregator_pad, event)
             }
+            EventView::Caps(caps) => {
+                let caps = caps.caps_owned();
+                let s = caps.structure(0).unwrap();
+
+                gst::trace!(CAT, obj = aggregator_pad, "Received caps {}", caps);
+
+                if s.name().starts_with("video/") {
+                    let mut state = self.state.lock().unwrap();
+                    let current_offset = state.current_offset;
+
+                    if let Some(stream) = state
+                        .streams
+                        .iter_mut()
+                        .find(|s| &s.sinkpad == aggregator_pad)
+                    {
+                        if !stream.caps().is_equal_fixed(&caps) {
+                            stream.caps.push(caps);
+                            stream.sample_desc_idx += 1;
+
+                            gst::debug!(
+                                CAT,
+                                obj = stream.sinkpad,
+                                "Starting new chunk at offset {} on caps change",
+                                current_offset,
+                            );
+
+                            stream.chunks.push(Chunk {
+                                offset: current_offset,
+                                samples: Vec::new(),
+                            });
+                        }
+                    }
+                }
+
+                self.parent_sink_event(aggregator_pad, event)
+            }
             _ => self.parent_sink_event(aggregator_pad, event),
         }
     }
@@ -2175,7 +2237,7 @@ impl AggregatorImpl for MP4Mux {
             let mut have_image_sequence = false; // we'll mark true if an image sequence
             let mut have_only_image_sequence = true; // we'll mark false if video found
             for stream in state.streams.iter().as_ref() {
-                let caps_structure = stream.caps.structure(0).unwrap();
+                let caps_structure = stream.caps().structure(0).unwrap();
 
                 if stream.image_sequence_mode() {
                     compatible_brands.insert(*b"iso8");

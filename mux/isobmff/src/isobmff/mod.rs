@@ -340,6 +340,9 @@ pub(crate) struct Sample {
 
     /// Size
     pub(crate) size: u32,
+
+    /// Whether the sample should point to the next sample description
+    pub(crate) sample_desc_idx: u32,
 }
 
 #[derive(Debug)]
@@ -354,7 +357,7 @@ pub(crate) struct Chunk {
 #[derive(Debug)]
 pub(crate) struct TrackConfiguration {
     /// Caps of this track
-    pub(crate) caps: gst::Caps,
+    pub(crate) caps: Vec<gst::Caps>,
 
     /// Set if this is an intra-only tracck
     pub(crate) delta_frames: DeltaFrames,
@@ -440,8 +443,16 @@ impl TrackConfiguration {
         if self.trak_timescale > 0 {
             self.trak_timescale
         } else {
-            caps_to_timescale(&self.caps)
+            caps_to_timescale(self.caps())
         }
+    }
+
+    pub(crate) fn caps(&self) -> &gst::Caps {
+        self.caps.first().unwrap()
+    }
+
+    pub(crate) fn stream_entry_count(&self) -> usize {
+        self.caps.len()
     }
 }
 
